@@ -11,6 +11,7 @@ description = "Shared foundation for freight platform services"
 [project.optional-dependencies]
 django = ["Django>=5,<6"]
 drf = ["Django>=5,<6", "djangorestframework>=3.15,<4"]
+test = ["pytest>=8,<9", "psycopg2-binary>=2.9,<3"]
 
 [tool.setuptools.packages.find]
 include = ["freight_platform*"]

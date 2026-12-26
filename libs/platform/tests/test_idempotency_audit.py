@@ -1,0 +1,507 @@
+"""PostgreSQL integration tests for LLD 2.5 and 3.
+
+Set FREIGHT_TEST_POSTGRES_DSN to a disposable PostgreSQL database. Each run
+creates and drops its own schema. No production tables are touched.
+"""
+
+import json
+import os
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from types import SimpleNamespace
+from uuid import UUID, uuid4
+
+import pytest
+from freight_platform.idempotency import request_body_digest
+
+ALIAS = "platform_test"
+ACTOR = UUID("00000000-0000-4000-8000-000000000001")
+OTHER = UUID("00000000-0000-4000-8000-000000000002")
+RESOURCE = UUID("00000000-0000-4000-8000-000000000003")
+
+
+def test_canonical_body_hash():
+    assert request_body_digest({"a": 1, "b": [2]}) == request_body_digest({"b": [2], "a": 1})
+    assert request_body_digest({"a": 1}) != request_body_digest({"a": 2})
+    with pytest.raises(ValueError):
+        request_body_digest({"a": float("nan")})
+
+
+@pytest.fixture(scope="module")
+def pg():
+    dsn = os.getenv("FREIGHT_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("Set FREIGHT_TEST_POSTGRES_DSN for PostgreSQL integration tests")
+    import django
+    import psycopg2
+    from django.apps import apps
+    from django.conf import settings
+    from django.db import connections
+    from psycopg2.extensions import parse_dsn
+
+    if not settings.configured:
+        settings.configure(
+            SECRET_KEY="test-only",
+            ALLOWED_HOSTS=["testserver"],
+            DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+        )
+    if not apps.ready:
+        django.setup()
+    schema = "platform_test_" + uuid4().hex
+    params = parse_dsn(dsn)
+    admin = psycopg2.connect(dsn)
+    admin.autocommit = True
+    with admin.cursor() as cursor:
+        cursor.execute(f'CREATE SCHEMA "{schema}"')
+    config = connections.databases["default"].copy()
+    config.update(
+        ENGINE="django.db.backends.postgresql",
+        NAME=params.get("dbname", "postgres"),
+        USER=params.get("user", ""),
+        PASSWORD=params.get("password", ""),
+        HOST=params.get("host", ""),
+        PORT=params.get("port", ""),
+        OPTIONS={"options": f"-c search_path={schema}"},
+    )
+    connections.databases[ALIAS] = config
+    try:
+        with connections[ALIAS].cursor() as cursor:
+            cursor.execute("""
+                CREATE TABLE idempotency_keys (
+                    actor_id uuid NOT NULL, key text NOT NULL,
+                    request_method text, request_path text, request_sha text NOT NULL,
+                    status_code integer, response jsonb,
+                    created_at timestamptz NOT NULL DEFAULT now(),
+                    PRIMARY KEY (actor_id, key)
+                );
+                CREATE TABLE audit_log (
+                    id bigserial PRIMARY KEY, occurred_at timestamptz NOT NULL,
+                    actor_id uuid, actor_role text, action text NOT NULL,
+                    resource_type text, resource_id text, outcome text NOT NULL,
+                    http_status integer, correlation_id text, detail jsonb
+                );
+                CREATE INDEX ON audit_log (resource_type, resource_id);
+                CREATE INDEX ON audit_log (occurred_at);
+                CREATE TABLE effects (id bigserial PRIMARY KEY, actor_id uuid NOT NULL);
+            """)
+        yield ALIAS
+    finally:
+        connections[ALIAS].close()
+        del connections[ALIAS]
+        del connections.databases[ALIAS]
+        with admin.cursor() as cursor:
+            cursor.execute(f'DROP SCHEMA "{schema}" CASCADE')
+        admin.close()
+
+
+@pytest.fixture
+def clean_pg(pg):
+    from django.db import connections
+
+    with connections[pg].cursor() as cursor:
+        cursor.execute("TRUNCATE effects, audit_log, idempotency_keys RESTART IDENTITY")
+    return pg
+
+
+def make_request(actor=ACTOR, key="example-key", body=None, path="/loads"):
+    from rest_framework.parsers import JSONParser
+    from rest_framework.request import Request
+    from rest_framework.test import APIRequestFactory
+
+    raw = APIRequestFactory().post(
+        path, {} if body is None else body, format="json", HTTP_IDEMPOTENCY_KEY=key
+    )
+    raw.correlation_id = "test-correlation"
+    request = Request(raw, parsers=[JSONParser()], authenticators=[])
+    request.user = SimpleNamespace(pk=actor, role="SHIPPER", is_authenticated=True)
+    return request
+
+
+def effect(request, using):
+    from django.db import connections
+    from freight_platform.audit import audit_success, set_audit_resource
+    from rest_framework.response import Response
+
+    with connections[using].cursor() as cursor:
+        cursor.execute("INSERT INTO effects (actor_id) VALUES (%s)", [str(request.user.pk)])
+    set_audit_resource(request, RESOURCE)
+    audit_success(request, 201, using=using, spec=("LOAD_CREATE", "load", None))
+    return Response({"id": str(RESOURCE)}, status=201)
+
+
+def count(using, table):
+    from django.db import connections
+
+    with connections[using].cursor() as cursor:
+        cursor.execute(f"SELECT count(*) FROM {table}")
+        return cursor.fetchone()[0]
+
+
+def test_twenty_concurrent_duplicates_have_one_effect(clean_pg):
+    from django.db import connections
+    from freight_platform.idempotency import execute_idempotent
+
+    barrier = Barrier(20)
+
+    def send(_):
+        try:
+            request = make_request(body={"weight": 10})
+            barrier.wait(timeout=20)
+            response = execute_idempotent(
+                request, lambda: effect(request, clean_pg), using=clean_pg
+            )
+            return response.status_code, response.data
+        finally:
+            connections[clean_pg].close()
+
+    with ThreadPoolExecutor(max_workers=20) as pool:
+        results = list(pool.map(send, range(20)))
+    assert all(result == (201, {"id": str(RESOURCE)}) for result in results)
+    assert count(clean_pg, "effects") == count(clean_pg, "idempotency_keys") == 1
+    assert count(clean_pg, "audit_log") == 1
+
+
+def test_mismatch_actor_isolation_and_path(clean_pg):
+    from freight_platform.idempotency import execute_idempotent
+
+    def send(actor, body, path="/loads"):
+        request = make_request(actor=actor, body=body, path=path)
+        return execute_idempotent(request, lambda: effect(request, clean_pg), using=clean_pg)
+
+    assert send(ACTOR, {"a": 1, "b": 2}).status_code == 201
+    assert send(ACTOR, {"b": 2, "a": 1}).status_code == 201
+    assert send(ACTOR, {"a": 2}).status_code == 422
+    assert send(ACTOR, {"a": 1, "b": 2}, "/other").status_code == 422
+    assert send(OTHER, {"a": 2}).status_code == 201
+    assert count(clean_pg, "effects") == count(clean_pg, "audit_log") == 2
+
+
+def test_concurrent_different_bodies_have_one_winner(clean_pg):
+    from django.db import connections
+    from freight_platform.idempotency import execute_idempotent
+
+    barrier = Barrier(2)
+
+    def send(value):
+        try:
+            request = make_request(body={"value": value})
+            barrier.wait(timeout=20)
+            return execute_idempotent(
+                request, lambda: effect(request, clean_pg), using=clean_pg
+            ).status_code
+        finally:
+            connections[clean_pg].close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(send, [1, 2])) == [201, 422]
+    assert count(clean_pg, "effects") == count(clean_pg, "audit_log") == 1
+
+
+@pytest.mark.parametrize("key", ["x" * 8, "x" * 64])
+def test_key_length_boundaries(clean_pg, key):
+    from freight_platform.idempotency import execute_idempotent
+
+    request = make_request(key=key)
+    assert (
+        execute_idempotent(request, lambda: effect(request, clean_pg), using=clean_pg).status_code
+        == 201
+    )
+
+
+@pytest.mark.parametrize("key", ["", "short", "x" * 65, "bad\nkey!"])
+def test_invalid_key_does_not_execute(clean_pg, key):
+    from freight_platform.idempotency import execute_idempotent
+
+    request = make_request(key=key)
+    response = execute_idempotent(request, lambda: effect(request, clean_pg), using=clean_pg)
+    assert response.status_code == 400
+    assert count(clean_pg, "effects") == count(clean_pg, "idempotency_keys") == 0
+
+
+def test_missing_actor_never_executes(clean_pg):
+    from freight_platform.idempotency import execute_idempotent
+
+    request = make_request(actor=None)
+    response = execute_idempotent(request, lambda: pytest.fail("must not execute"), using=clean_pg)
+    assert response.status_code == 401
+    assert count(clean_pg, "idempotency_keys") == 0
+
+
+def test_non_json_body_is_rejected(clean_pg):
+    from freight_platform.idempotency import execute_idempotent
+
+    request = make_request()
+    request._request.META["CONTENT_TYPE"] = "text/plain"
+    response = execute_idempotent(request, lambda: pytest.fail("must not execute"), using=clean_pg)
+    assert response.status_code == 415
+
+
+def test_exception_and_server_failure_roll_back_and_allow_retry(clean_pg):
+    from freight_platform.idempotency import execute_idempotent
+    from rest_framework.response import Response
+
+    request = make_request()
+
+    def fail():
+        effect(request, clean_pg)
+        raise RuntimeError("failure")
+
+    with pytest.raises(RuntimeError, match="failure"):
+        execute_idempotent(request, fail, using=clean_pg)
+    assert count(clean_pg, "effects") == count(clean_pg, "audit_log") == 0
+
+    def unavailable():
+        effect(request, clean_pg)
+        return Response({"error": "unavailable"}, status=503)
+
+    assert execute_idempotent(request, unavailable, using=clean_pg).status_code == 503
+    assert count(clean_pg, "idempotency_keys") == count(clean_pg, "effects") == 0
+    assert (
+        execute_idempotent(request, lambda: effect(request, clean_pg), using=clean_pg).status_code
+        == 201
+    )
+
+
+def test_failed_response_rolls_back_effect_and_replays(clean_pg):
+    from freight_platform.idempotency import execute_idempotent
+    from rest_framework.response import Response
+
+    request = make_request()
+
+    def conflict():
+        effect(request, clean_pg)
+        return Response({"error": "conflict"}, status=409)
+
+    first = execute_idempotent(request, conflict, using=clean_pg)
+    replay = execute_idempotent(request, lambda: pytest.fail("must replay"), using=clean_pg)
+    assert (
+        (first.status_code, first.data)
+        == (replay.status_code, replay.data)
+        == (409, {"error": "conflict"})
+    )
+    assert count(clean_pg, "effects") == count(clean_pg, "audit_log") == 0
+
+
+def test_platform_error_replays_without_business_writes(clean_pg):
+    from freight_platform.errors import PlatformError
+    from freight_platform.idempotency import execute_idempotent
+
+    request = make_request()
+
+    def conflict():
+        effect(request, clean_pg)
+        raise PlatformError("ALREADY_AWARDED", "Load already awarded", 409)
+
+    first = execute_idempotent(request, conflict, using=clean_pg)
+    replay = execute_idempotent(request, lambda: pytest.fail("must replay"), using=clean_pg)
+    assert first.status_code == replay.status_code == 409
+    assert first.data == replay.data
+    assert first.data["error"] == "ALREADY_AWARDED"
+    assert count(clean_pg, "effects") == count(clean_pg, "audit_log") == 0
+    assert count(clean_pg, "idempotency_keys") == 1
+
+
+@pytest.mark.parametrize("kind", ["conflict", "validation", "not_found", "denied"])
+def test_drf_errors_replay_without_business_writes(clean_pg, kind):
+    from django.core.exceptions import PermissionDenied
+    from django.http import Http404
+    from freight_platform.idempotency import execute_idempotent
+    from rest_framework.exceptions import APIException, ValidationError
+
+    class Conflict(APIException):
+        status_code = 409
+
+    error, status = {
+        "conflict": (Conflict("conflict"), 409),
+        "validation": (ValidationError("invalid"), 400),
+        "not_found": (Http404(), 404),
+        "denied": (PermissionDenied(), 403),
+    }[kind]
+    request = make_request()
+
+    def fail():
+        effect(request, clean_pg)
+        raise error
+
+    first = execute_idempotent(request, fail, using=clean_pg)
+    replay = execute_idempotent(request, lambda: pytest.fail("must replay"), using=clean_pg)
+    assert first.status_code == replay.status_code == status
+    assert first.data == replay.data
+    assert count(clean_pg, "effects") == count(clean_pg, "audit_log") == 0
+    assert count(clean_pg, "idempotency_keys") == 1
+
+
+def test_drf_error_does_not_poison_outer_atomic_request(clean_pg, monkeypatch):
+    from django.db import connections, transaction
+    from freight_platform.idempotency import execute_idempotent
+    from rest_framework.exceptions import ValidationError
+
+    monkeypatch.setitem(connections[clean_pg].settings_dict, "ATOMIC_REQUESTS", True)
+    request = make_request()
+
+    def fail():
+        raise ValidationError("invalid")
+
+    with transaction.atomic(using=clean_pg):
+        response = execute_idempotent(request, fail, using=clean_pg)
+        assert response.status_code == 400
+        assert not transaction.get_rollback(using=clean_pg)
+    assert count(clean_pg, "idempotency_keys") == 1
+
+
+def test_outer_rollback_removes_effect_key_and_audit(clean_pg):
+    from django.db import transaction
+    from freight_platform.idempotency import execute_idempotent
+
+    request = make_request()
+    with transaction.atomic(using=clean_pg):
+        execute_idempotent(request, lambda: effect(request, clean_pg), using=clean_pg)
+        transaction.set_rollback(True, using=clean_pg)
+    assert count(clean_pg, "effects") == count(clean_pg, "audit_log") == 0
+    assert count(clean_pg, "idempotency_keys") == 0
+    assert (
+        execute_idempotent(request, lambda: effect(request, clean_pg), using=clean_pg).status_code
+        == 201
+    )
+
+
+def test_purge_only_removes_old_keys(clean_pg):
+    from django.db import connections
+    from freight_platform.idempotency import execute_idempotent, purge_expired_idempotency
+
+    for key in ("old-key-1", "new-key-1"):
+        request = make_request(key=key)
+        execute_idempotent(
+            request, lambda request=request: effect(request, clean_pg), using=clean_pg
+        )
+    with connections[clean_pg].cursor() as cursor:
+        cursor.execute(
+            "UPDATE idempotency_keys SET created_at = now() - interval '25 hours' WHERE key = %s",
+            ["old-key-1"],
+        )
+    assert purge_expired_idempotency(using=clean_pg) == 1
+    assert count(clean_pg, "idempotency_keys") == 1
+
+
+@pytest.fixture
+def audit_client(clean_pg):
+    from django.test import Client, override_settings
+    from django.urls import path
+    from freight_platform.audit import audit_action, audited, set_audit_resource
+    from freight_platform.idempotency import idempotent
+    from rest_framework.authentication import BaseAuthentication
+    from rest_framework.exceptions import APIException, AuthenticationFailed, PermissionDenied
+    from rest_framework.response import Response
+    from rest_framework.views import APIView
+
+    class TestAuthentication(BaseAuthentication):
+        def authenticate(self, request):
+            if request.headers.get("X-Test-Anonymous"):
+                raise AuthenticationFailed()
+            return SimpleNamespace(pk=ACTOR, role="SHIPPER", is_authenticated=True), None
+
+        def authenticate_header(self, request):
+            return "Test"
+
+    class Conflict(APIException):
+        status_code = 409
+
+    @audit_action("LOAD_CREATE", "load", resource_kwarg="load_id")
+    class TestView(APIView):
+        authentication_classes = [TestAuthentication]
+        permission_classes = []
+
+        @idempotent(using=clean_pg)
+        @audited(using=clean_pg)
+        def post(self, request, load_id):
+            if request.data.get("deny"):
+                raise PermissionDenied()
+            if request.data.get("fail"):
+                raise RuntimeError("internal failure")
+            if request.data.get("conflict"):
+                from django.db import connections
+
+                with connections[clean_pg].cursor() as cursor:
+                    cursor.execute("INSERT INTO effects (actor_id) VALUES (%s)", [str(ACTOR)])
+                raise Conflict()
+            set_audit_resource(request, load_id, on_behalf_of=OTHER)
+            from django.db import connections
+
+            with connections[clean_pg].cursor() as cursor:
+                cursor.execute("INSERT INTO effects (actor_id) VALUES (%s)", [str(ACTOR)])
+            return Response({"id": str(load_id)}, status=201)
+
+    module = sys.modules[__name__]
+    module.urlpatterns = [path("loads/<uuid:load_id>", TestView.as_view())]
+    with override_settings(
+        ROOT_URLCONF=__name__,
+        ALLOWED_HOSTS=["testserver"],
+        MIDDLEWARE=[
+            "freight_platform.correlation.CorrelationMiddleware",
+            "freight_platform.audit.AuditMiddleware",
+        ],
+        FREIGHT_AUDIT_DATABASE_ALIAS=clean_pg,
+        REST_FRAMEWORK={"UNAUTHENTICATED_USER": None},
+    ):
+        yield Client(raise_request_exception=False)
+    del module.urlpatterns
+
+
+def test_audit_schema_and_no_sensitive_data(audit_client, clean_pg):
+    from django.db import connections
+
+    url = f"/loads/{RESOURCE}"
+    headers = {"HTTP_IDEMPOTENCY_KEY": "example-key", "HTTP_X_CORRELATION_ID": "test-correlation"}
+    response = audit_client.post(
+        url, {"password": "secret-password"}, content_type="application/json", **headers
+    )
+    assert response.status_code == 201
+    replay = audit_client.post(
+        url, {"password": "secret-password"}, content_type="application/json", **headers
+    )
+    assert replay.status_code == 201
+    denied = audit_client.post(
+        url,
+        {"deny": True, "token": "secret-token"},
+        content_type="application/json",
+        HTTP_IDEMPOTENCY_KEY="denied-key",
+        HTTP_X_CORRELATION_ID="denied-correlation",
+    )
+    assert denied.status_code == 403
+    failed = audit_client.post(
+        url, {"fail": True}, content_type="application/json", HTTP_IDEMPOTENCY_KEY="failure-key"
+    )
+    assert failed.status_code == 500
+    conflict = audit_client.post(
+        url,
+        {"conflict": True},
+        content_type="application/json",
+        HTTP_IDEMPOTENCY_KEY="conflict-key",
+    )
+    assert conflict.status_code == 409
+    anonymous = audit_client.post(
+        url, {}, content_type="application/json", HTTP_X_TEST_ANONYMOUS="1"
+    )
+    assert anonymous.status_code == 401
+    with connections[clean_pg].cursor() as cursor:
+        cursor.execute(
+            "SELECT occurred_at, actor_id, actor_role, action, resource_type, resource_id, "
+            "outcome, http_status, correlation_id, detail FROM audit_log ORDER BY id"
+        )
+        rows = cursor.fetchall()
+    assert len(rows) == 5
+    success, denied_row, failed_row, conflict_row, anonymous_row = rows
+    assert success[0] is not None
+    assert str(success[1]) == str(ACTOR)
+    assert success[2:5] == ("SHIPPER", "LOAD_CREATE", "load")
+    assert success[5:9] == (str(RESOURCE), "SUCCESS", 201, "test-correlation")
+    detail = json.loads(success[9]) if isinstance(success[9], str) else success[9]
+    assert detail == {"onBehalfOf": str(OTHER)}
+    assert denied_row[6:9] == ("DENIED", 403, "denied-correlation")
+    assert failed_row[6:8] == ("FAILED", 500)
+    assert conflict_row[6:8] == ("FAILED", 409)
+    assert anonymous_row[1:3] == (None, None)
+    assert anonymous_row[6:8] == ("DENIED", 401)
+    assert "secret-password" not in str(rows) and "secret-token" not in str(rows)
+    assert count(clean_pg, "effects") == 1

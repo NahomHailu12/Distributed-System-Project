@@ -119,3 +119,73 @@ for review. HEAD is also supported by the Django views.
 From the repository root, install Django and pytest for tests and the `drf`
 extra to exercise the optional DRF adapter. Run
 `python -m pytest -q libs/platform/tests` and `python -m ruff check .`.
+
+## Idempotency and audit
+
+Install the `drf` extra and use PostgreSQL at its default READ COMMITTED
+isolation level. Each service owns its own `idempotency_keys` and `audit_log`
+tables as specified in LLD sections 2.5 and 3. This package uses those tables
+directly. Their creation and database grants belong to the service migrations.
+The application role should have INSERT and SELECT on `audit_log`, with no
+UPDATE or DELETE permission.
+
+Place `AuditMiddleware` after `CorrelationMiddleware` in `MIDDLEWARE`.
+Label each mutating view with its domain action and resource type. Apply
+`idempotent` outside `audited` so a replay does not create another audit row.
+
+```python
+from rest_framework.views import APIView
+from rest_framework.response import Response
+from freight_platform.audit import audit_action, audited, set_audit_resource
+from freight_platform.idempotency import idempotent
+
+@audit_action("LOAD_CREATE", "load")
+class CreateLoad(APIView):
+    @idempotent
+    @audited
+    def post(self, request):
+        # Create the load using the same database transaction.
+        load = create_load(request.data, request.user)
+        set_audit_resource(request, load.id)
+        return Response({"id": str(load.id)}, status=201)
+```
+
+For an existing resource, pass `resource_kwarg="load_id"` to
+`audit_action`. Use `set_audit_resource` for a newly created UUID and, when
+needed, a verified `on_behalf_of` UUID. Audit detail accepts only this explicit
+identifier. It never copies request bodies, query strings or authorization
+headers. The authenticated principal must expose a UUID `pk` and a
+`role` from the LLD role set. Service principals with text client IDs need a
+stable UUID mapping in the service's authentication adapter.
+
+For a non-idempotent endpoint such as token issuance, use `audited` without
+`idempotent`. Never cache token responses. For a flow requiring a remote
+preflight outside the transaction, call `execute_idempotent(request,
+operation, using=...)` after the preflight. The operation must return a DRF
+JSON Response and perform its database writes on the same alias. Insert the
+success audit with `audit_success` inside the operation. External side effects
+are outside the transaction guarantee.
+
+The key must be 8–64 printable characters. The hash uses compact, sorted JSON.
+Reusing a key for a different body, method or path returns 422. Replay returns
+the stored status and JSON body. Returned 4xx responses and raised
+`PlatformError` 4xx responses are stored after rolling back business writes.
+Other exceptions and 5xx responses leave the key available for retry.
+Do not use query parameters to change a mutation's
+meaning. The service's hourly job should call `purge_expired_idempotency` to
+remove rows older than 24 hours.
+
+The middleware inserts denied and failed attempts after the view transaction
+ends. `FREIGHT_AUDIT_DATABASE_ALIAS` defaults to `default` and may name a
+separate autocommit connection to the same service database. A failure audit
+requires autocommit and raises if the connection is still in a transaction.
+Unlabelled views are not audited, so every write view must be labelled and
+wrapped or explicitly call `audit_success` inside its business transaction.
+
+### PostgreSQL tests
+
+Install the `drf` and `test` extras with `python -m pip install -e ".[drf,test]"`
+from `libs/platform`. Set `FREIGHT_TEST_POSTGRES_DSN` to a disposable PostgreSQL database with
+permission to create schemas, then run
+`python -m pytest -q libs/platform/tests`. The integration tests create and
+drop a uniquely named schema. Without the variable, those tests are skipped.
