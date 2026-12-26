@@ -5,6 +5,7 @@ import os
 import signal
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import Request, urlopen
 from uuid import uuid4
@@ -16,6 +17,9 @@ INTERNAL = int(os.environ["INFRA_STUB_INTERNAL_PORT"])
 CONSUL = os.environ["INFRA_CONSUL_URL"]
 EDGE = os.getenv("EDGE_AUTH_STUB") == "true"
 STOP = threading.Event()
+START = time.monotonic()
+REQUESTS = 0
+LOCK = threading.Lock()
 ROUTES = {
     "matching": ("loads", "bids", "audit/matching"),
     "shipment": ("shipments", "audit/shipments"),
@@ -77,7 +81,21 @@ def register_until_stopped(services):
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        global REQUESTS
         path = self.path.split("?", 1)[0]
+        if path == "/metrics" and self.server.server_port == PUBLIC and not EDGE:
+            body = (
+                "# TYPE freight_stub_requests_total counter\n"
+                f"freight_stub_requests_total {REQUESTS}\n"
+                "# TYPE freight_stub_uptime_seconds gauge\n"
+                f"freight_stub_uptime_seconds {time.monotonic() - START:.3f}\n"
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if EDGE and path == "/verify":
             self.send_response(200)
             self.send_header("X-User-Id", "00000000-0000-4000-8000-000000000001")
@@ -98,6 +116,9 @@ class Handler(BaseHTTPRequestHandler):
         if not available:
             self.send_error(404)
             return
+        if path.startswith("/api/v1/"):
+            with LOCK:
+                REQUESTS += 1
         body = json.dumps({"instance": INSTANCE, "port": port, "stub": True}).encode()
         self.send_response(503 if STOP.is_set() else 200)
         self.send_header("Content-Type", "application/json")

@@ -83,8 +83,8 @@ def prepare_certificate() -> None:
 
 def main() -> None:
     DIRECTORY.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for database in ("matching", "events", "ledger", "auth"):
-        password(database)
+    for name in ("matching", "events", "ledger", "auth", "grafana"):
+        password(name)
     prepare_broker()
     prepare_certificate()
 
