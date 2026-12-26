@@ -1,0 +1,12 @@
+http:
+  middlewares:
+    stub-auth:
+      forwardAuth:
+        address: http://edge-auth:8000/verify
+        authResponseHeaders: [X-User-Id, X-User-Roles, X-Correlation-Id]
+tls:
+  stores:
+    default:
+      defaultCertificate:
+        certFile: /run/secrets/gateway_cert
+        keyFile: /run/secrets/gateway_key

@@ -1,0 +1,153 @@
+name: freight
+x-profiles: &profiles [core, obs, full]
+x-postgres: &postgres
+  image: postgres:16-alpine
+  profiles: *profiles
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d $$POSTGRES_DB"]
+    start_period: 60s
+    interval: 5s
+    timeout: 8s
+    retries: 20
+x-stub: &stub
+  image: python:3.12-alpine
+  profiles: *profiles
+  env_file: ../config/base.env
+  volumes:
+    - ./stub.py:/app/stub.py:ro
+  command: [python, -u, /app/stub.py]
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)"]
+    interval: 5s
+    timeout: 8s
+    retries: 15
+
+services:
+  matching-db:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: matching_db
+      POSTGRES_PASSWORD_FILE: /run/secrets/matching_password
+    secrets: [matching_password]
+    volumes: [matching_data:/var/lib/postgresql/data]
+  events-db:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: events_db
+      POSTGRES_PASSWORD_FILE: /run/secrets/events_password
+    secrets: [events_password]
+    volumes: [events_data:/var/lib/postgresql/data]
+  ledger-db:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: ledger_db
+      POSTGRES_PASSWORD_FILE: /run/secrets/ledger_password
+    secrets: [ledger_password]
+    volumes: [ledger_data:/var/lib/postgresql/data]
+  auth-db:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: auth_db
+      POSTGRES_PASSWORD_FILE: /run/secrets/auth_password
+    secrets: [auth_password]
+    volumes: [auth_data:/var/lib/postgresql/data]
+
+  redis:
+    image: redis:7.4-alpine
+    profiles: *profiles
+    command: [redis-server, --maxmemory, 64mb, --maxmemory-policy, allkeys-lru]
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:3.13.7-management
+    profiles: *profiles
+    user: rabbitmq
+    hostname: rabbitmq
+    volumes:
+      - rabbit_data:/var/lib/rabbitmq
+      - ./rabbitmq.conf:/etc/rabbitmq/conf.d/30-freight.conf:ro
+    secrets: [rabbitmq_definitions]
+    healthcheck:
+      test: [CMD, rabbitmq-diagnostics, -q, check_running]
+      start_period: 45s
+      interval: 10s
+      timeout: 15s
+      retries: 20
+
+  consul:
+    image: hashicorp/consul:1.20.6
+    profiles: *profiles
+    command: [agent, -dev, -client=0.0.0.0, -ui, -bind=0.0.0.0]
+    healthcheck:
+      test: [CMD, consul, members]
+      interval: 3s
+      timeout: 2s
+      retries: 15
+
+  stub:
+    <<: *stub
+    scale: 2
+    depends_on:
+      consul:
+        condition: service_healthy
+
+  edge-auth:
+    <<: *stub
+    environment:
+      EDGE_AUTH_STUB: "true"
+
+  traefik:
+    image: traefik:v3.7.14
+    profiles: *profiles
+    restart: unless-stopped
+    depends_on:
+      consul:
+        condition: service_healthy
+    command:
+      - --entrypoints.web.address=:80
+      - --entrypoints.websecure.address=:443
+      - --entrypoints.websecure.http.tls=true
+      - --providers.consulcatalog.endpoint.address=consul:8500
+      - --providers.consulcatalog.exposedbydefault=false
+      - --providers.consulcatalog.refreshinterval=1s
+      - --providers.consulcatalog.strictchecks=passing
+      - --providers.file.filename=/etc/traefik/dynamic.yml
+      - --ping=true
+    ports:
+      - "127.0.0.1:${FREIGHT_HTTP_PORT:-80}:80"
+      - "127.0.0.1:${FREIGHT_HTTPS_PORT:-443}:443"
+    secrets: [gateway_cert, gateway_key]
+    volumes:
+      - ../gateway/dynamic.yml:/etc/traefik/dynamic.yml:ro
+    healthcheck:
+      test: [CMD, traefik, healthcheck, --ping]
+      interval: 3s
+      timeout: 2s
+      retries: 15
+
+volumes:
+  matching_data:
+  events_data:
+  ledger_data:
+  auth_data:
+  rabbit_data:
+
+secrets:
+  matching_password:
+    file: ../../run/secrets/matching.secret
+  events_password:
+    file: ../../run/secrets/events.secret
+  ledger_password:
+    file: ../../run/secrets/ledger.secret
+  auth_password:
+    file: ../../run/secrets/auth.secret
+  rabbitmq_definitions:
+    file: ../../run/secrets/rabbitmq.json
+  gateway_cert:
+    file: ../../run/secrets/gateway.pem
+  gateway_key:
+    file: ../../run/secrets/gateway.key
