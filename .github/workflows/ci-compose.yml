@@ -1,0 +1,26 @@
+name: Stage 4 - Compose smoke
+on:
+  pull_request:
+    branches: [main, deploy, gateway]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pytest==8.4.2 PyYAML==6.0.3
+      - run: make test
+      - run: bash scripts/smoke-test.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: t03-smoke
+          path: results/freight-t03-smoke-*/*.txt

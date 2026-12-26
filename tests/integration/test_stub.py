@@ -50,6 +50,9 @@ def test_listener_boundaries(stub, role):
         try:
             with urlopen(base + "/ready", timeout=2) as response:
                 assert json.load(response)["instance"] == stub["INSTANCE"]
+            if role == "public":
+                with urlopen(base + "/metrics", timeout=2) as response:
+                    assert b"freight_stub_requests_total 0" in response.read()
             for path, allowed in [
                 ("/api/v1/loads", "public"),
                 ("/internal/v1/holds", "internal"),
@@ -65,6 +68,15 @@ def test_listener_boundaries(stub, role):
                     with pytest.raises(HTTPError) as error:
                         urlopen(base + path, timeout=2)
                     assert error.value.code == 404
+            if role == "public":
+                with urlopen(base + "/metrics", timeout=2) as response:
+                    body = response.read()
+                    assert b"freight_stub_requests_total 1" in body
+                    assert b"freight_stub_uptime_seconds" in body
+            else:
+                with pytest.raises(HTTPError) as error:
+                    urlopen(base + "/metrics", timeout=2)
+                assert error.value.code == 404
         finally:
             server.shutdown()
             thread.join()

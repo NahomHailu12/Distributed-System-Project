@@ -13,15 +13,26 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 COMPOSE = ROOT / "infra/compose/docker-compose.yml"
-PROJECT = os.getenv("FREIGHT_TEST_PROJECT")
+PROJECT = os.getenv("FREIGHT_TEST_PROJECT", "")
 LIVE = pytest.mark.skipif(
-    PROJECT != "freight-t03", reason="Requires an isolated freight-t03 Compose project"
+    PROJECT != "freight-t03" and not PROJECT.startswith("freight-t03-smoke-"),
+    reason="Requires an isolated freight-t03 Compose project",
 )
 
 
 def compose(*args, stdin=None):
     return subprocess.run(
-        ["docker", "compose", "-p", "freight-t03", "-f", COMPOSE, "--profile", "core", *args],
+        [
+            "docker",
+            "compose",
+            "-p",
+            PROJECT or "freight-t03",
+            "-f",
+            COMPOSE,
+            "--profile",
+            "core",
+            *args,
+        ],
         cwd=ROOT,
         input=stdin,
         capture_output=True,
@@ -39,6 +50,14 @@ def test_core_profile():
         assert db["environment"]["POSTGRES_DB"] == f"{name}_db"
         assert db["environment"]["POSTGRES_PASSWORD_FILE"] == f"/run/secrets/{name}_password"
         assert db["secrets"][0]["source"] == f"{name}_password"
+        job = services[f"{name}-migrate"]
+        assert job["depends_on"][f"{name}-db"]["condition"] == "service_healthy"
+        consumer = "edge-auth" if name == "auth" else "stub"
+        assert services[consumer]["depends_on"][f"{name}-migrate"]["condition"] == (
+            "service_completed_successfully"
+        )
+    assert services["stub"]["environment"]["FREIGHT_ENV"] == "lab"
+    assert "prometheus" not in services
     assert services["stub"]["scale"] == 2
     assert {s for s in services if services[s].get("ports")} == {"traefik"}
     assert {p["target"] for p in services["traefik"]["ports"]} == {80, 443}
@@ -135,8 +154,18 @@ print(json.dumps([passing("stub"), internal]))
         urlopen(f"{base}/internal/v1/holds", context=tls, timeout=3)
     assert error.value.code == 404
     for line in compose("ps", "--format", "json").splitlines():
-        ports = json.loads(line).get("Publishers") or []
-        assert all(p["PublishedPort"] == 0 or p["TargetPort"] in (80, 443) for p in ports)
+        container = json.loads(line)
+        ports = container.get("Publishers") or []
+        allowed = {
+            "traefik": (80, 443),
+            "grafana": (3000,),
+            "prometheus": (9090,),
+            "consul": (8500,),
+        }
+        for port in ports:
+            if port["PublishedPort"]:
+                assert port["TargetPort"] in allowed[container["Service"]]
+                assert port["URL"] == "127.0.0.1"
 
 
 @LIVE
