@@ -79,7 +79,8 @@ def test_data_sources_and_secrets():
     for name in ("matching", "events", "ledger", "auth"):
         exporter = services[name + "-exporter"]
         assert exporter["secrets"] == [name + "_password"]
-        assert exporter["command"] == [f"--datasource.pass-file=/run/secrets/{name}_password"]
+        assert exporter["environment"]["DATA_SOURCE_PASS_FILE"] == f"/run/secrets/{name}_password"
+        assert "command" not in exporter
         assert exporter["environment"]["DATA_SOURCE_URI"].startswith(f"{name}-db:5432/{name}_db?")
     assert "rabbitmq_prometheus" in (ROOT / "infra/compose/enabled_plugins").read_text()
     assert all(item["file"].startswith("../../run/secrets/") for item in config["secrets"].values())

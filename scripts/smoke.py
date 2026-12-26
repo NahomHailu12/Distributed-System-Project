@@ -98,6 +98,24 @@ def main():
             screenshot(args.browser, evidence)
         if result.returncode or elapsed > 600:
             raise SystemExit("T03 smoke checks failed or exceeded 600 seconds")
+    except subprocess.CalledProcessError:
+        # Keep startup diagnostics available before Compose removes the containers.
+        subprocess.run(
+            [
+                *compose,
+                "logs",
+                "--no-color",
+                "--tail",
+                "15",
+                "matching-exporter",
+                "events-exporter",
+                "ledger-exporter",
+                "auth-exporter",
+                "cadvisor",
+            ],
+            check=False,
+        )
+        raise
     finally:
         try:
             ids = subprocess.check_output([*compose, "ps", "-q"], text=True).split()

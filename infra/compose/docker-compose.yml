@@ -228,7 +228,7 @@ services:
     environment:
       DATA_SOURCE_URI: matching-db:5432/matching_db?sslmode=disable
       DATA_SOURCE_USER: postgres
-    command: [--datasource.pass-file=/run/secrets/matching_password]
+      DATA_SOURCE_PASS_FILE: /run/secrets/matching_password
     secrets: [matching_password]
     depends_on:
       matching-db: {condition: service_healthy}
@@ -237,7 +237,7 @@ services:
     environment:
       DATA_SOURCE_URI: events-db:5432/events_db?sslmode=disable
       DATA_SOURCE_USER: postgres
-    command: [--datasource.pass-file=/run/secrets/events_password]
+      DATA_SOURCE_PASS_FILE: /run/secrets/events_password
     secrets: [events_password]
     depends_on:
       events-db: {condition: service_healthy}
@@ -246,7 +246,7 @@ services:
     environment:
       DATA_SOURCE_URI: ledger-db:5432/ledger_db?sslmode=disable
       DATA_SOURCE_USER: postgres
-    command: [--datasource.pass-file=/run/secrets/ledger_password]
+      DATA_SOURCE_PASS_FILE: /run/secrets/ledger_password
     secrets: [ledger_password]
     depends_on:
       ledger-db: {condition: service_healthy}
@@ -255,7 +255,7 @@ services:
     environment:
       DATA_SOURCE_URI: auth-db:5432/auth_db?sslmode=disable
       DATA_SOURCE_USER: postgres
-    command: [--datasource.pass-file=/run/secrets/auth_password]
+      DATA_SOURCE_PASS_FILE: /run/secrets/auth_password
     secrets: [auth_password]
     depends_on:
       auth-db: {condition: service_healthy}
