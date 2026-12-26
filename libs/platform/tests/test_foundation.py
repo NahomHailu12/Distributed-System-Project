@@ -636,3 +636,61 @@ def test_wsgi_handler_uses_native_file_wrapper(monkeypatch):
     assert result.read() == b"file data"
     result.close()
     assert file.closed
+
+
+def test_drf_errors_roll_back_atomic_requests(monkeypatch):
+    pytest.importorskip("rest_framework")
+    from django.db import connections
+    from django.db.utils import ConnectionHandler
+    from rest_framework.exceptions import ValidationError
+    from rest_framework.views import APIView
+
+    alias = "platform_rollback_test"
+    database = ConnectionHandler(
+        {
+            "default": {
+                "ENGINE": "django.db.backends.sqlite3",
+                "NAME": ":memory:",
+                "ATOMIC_REQUESTS": True,
+            }
+        }
+    ).settings["default"]
+    monkeypatch.setitem(connections.databases, alias, database)
+    connection = connections[alias]
+
+    class WriteView(APIView):
+        authentication_classes = []
+        permission_classes = []
+        throttle_classes = []
+
+        def get_exception_handler(self):
+            return drf_exception_handler
+
+        def post(self, request, kind):
+            assert connection.in_atomic_block
+            with connection.cursor() as cursor:
+                cursor.execute("INSERT INTO rollback_probe (value) VALUES (1)")
+                cursor.execute("SELECT COUNT(*) FROM rollback_probe")
+                assert cursor.fetchone()[0] == 1
+            if kind == "platform":
+                raise PlatformError("CONFLICT", "Conflict", 409)
+            raise ValidationError("Invalid input")
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("CREATE TABLE rollback_probe (value INTEGER NOT NULL)")
+        with override_settings(
+            ROOT_URLCONF=(path("write/<str:kind>", WriteView.as_view()),),
+            REST_FRAMEWORK={"UNAUTHENTICATED_USER": None},
+        ):
+            for kind, status in (("platform", 409), ("validation", 400)):
+                response = Client().post(f"/write/{kind}", HTTP_X_CORRELATION_ID="rollback-id")
+                assert response.status_code == status
+                assert response.json()["correlationId"] == "rollback-id"
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT COUNT(*) FROM rollback_probe")
+                    assert cursor.fetchone()[0] == 0
+    finally:
+        if connection.connection is not None:
+            connection.connection.close()
+        del connections[alias]

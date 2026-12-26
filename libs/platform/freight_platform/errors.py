@@ -60,9 +60,10 @@ def drf_exception_handler(exc: Exception, context: dict[str, Any]) -> Any:
     """Normalize handled DRF errors while retaining DRF's status and headers."""
     from rest_framework.exceptions import ValidationError
     from rest_framework.response import Response
-    from rest_framework.views import exception_handler
+    from rest_framework.views import exception_handler, set_rollback
 
     if isinstance(exc, PlatformError):
+        set_rollback()
         return Response(exc.as_dict(), status=exc.status_code)
     response = exception_handler(exc, context)
     if response is None:
