@@ -106,7 +106,15 @@ def test_monitoring():
     assert len(query(PROM, "pg_up == 1")) == 4
     assert query(PROM, "redis_up == 1")
     assert query(PROM, "rabbitmq_build_info")
-    assert len(query(PROM, 'container_memory_usage_bytes{name=~"' + PROJECT + '-stub-.*"}')) == 2
+    samples = query(PROM, 'container_memory_usage_bytes{name=~"' + PROJECT + '-stub-.*"}')
+    if len(samples) != 2:
+        summary = [
+            (s["metric"].get("id"), s["metric"].get("name"))
+            for s in query(PROM, "container_memory_usage_bytes")
+        ]
+        print("cAdvisor memory series (id, name)", summary)
+        subprocess.run(["docker", "logs", "--tail", "12", f"{PROJECT}-cadvisor-1"], check=False)
+    assert len(samples) == 2
     password = (ROOT / "run/secrets/grafana.secret").read_text().strip()
     auth = base64.b64encode(f"admin:{password}".encode()).decode()
     base = GRAFANA + "/api/datasources/proxy/uid/freight-prometheus"

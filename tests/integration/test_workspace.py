@@ -163,6 +163,7 @@ def test_gateway_templates_and_ci():
 def test_fault_cleanup(monkeypatch, action, recovery, limit, failure):
     fault = runpy.run_path(str(ROOT / "tests/integration/test_faults.py"))
     scope = fault["test_failover"].__globals__
+    monkeypatch.setitem(scope, "print", lambda *args, **kwargs: None)
     calls = []
     monkeypatch.setitem(scope, "PROJECT", "freight-t03-smoke-fake")
     monkeypatch.setitem(scope, "wait_for_pair", lambda tls: {"victim", "survivor"})
@@ -190,7 +191,7 @@ def test_fault_cleanup(monkeypatch, action, recovery, limit, failure):
 @pytest.mark.parametrize(
     ("elapsed", "status", "fails"), [(599, 0, False), (601, 0, True), (30, 1, True)]
 )
-def test_smoke_deadline_and_cleanup(monkeypatch, tmp_path, elapsed, status, fails):
+def test_smoke_deadline_and_cleanup(monkeypatch, tmp_path, elapsed, status, fails, capsys):
     import sys
     from subprocess import CompletedProcess
 
@@ -238,3 +239,4 @@ def test_smoke_deadline_and_cleanup(monkeypatch, tmp_path, elapsed, status, fail
     timing = next(tmp_path.glob("results/*/timing.txt")).read_text()
     assert f"Startup and tests {elapsed:.2f}s" in timing
     assert f"Full smoke workflow {elapsed + 8:.2f}s" in timing
+    assert "Full smoke workflow" in capsys.readouterr().out
