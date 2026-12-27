@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 
@@ -16,8 +17,33 @@ DIRECTORY = ROOT / "run/secrets"
 def password(name: str) -> str:
     path = DIRECTORY / f"{name}.secret"
     if not path.exists():
-        path.write_text(secrets.token_hex(32), encoding="ascii")
-    return path.read_text(encoding="ascii").strip()
+        with path.open("x", encoding="ascii") as handle:
+            handle.write(secrets.token_hex(32))
+    value = path.read_text(encoding="ascii").strip()
+    if not value:
+        raise SystemExit(f"Empty secret file: {path.name}")
+    return value
+
+
+def protect(path: Path, mode: int) -> None:
+    if path.is_symlink() or not (path.is_dir() or path.is_file()):
+        raise SystemExit(f"Unexpected secret path: {path.name}")
+    if os.name == "posix":
+        if path.stat().st_uid != os.getuid() or (path.is_file() and path.stat().st_nlink != 1):
+            raise SystemExit(f"Unsafe secret ownership or link count: {path.name}")
+        path.chmod(mode)
+        if stat.S_IMODE(path.stat().st_mode) != mode:
+            raise SystemExit(f"Cannot protect {path.name}")
+
+
+def mount_copy(source: Path) -> None:
+    # File-backed Compose secrets preserve host modes. Non-root container UIDs
+    # need a readable copy, confined to an owner-only directory on the host.
+    target = DIRECTORY / "mounts" / source.name
+    if target.exists() or target.is_symlink():
+        protect(target, 0o600)
+    target.write_bytes(source.read_bytes())
+    protect(target, 0o444)
 
 
 def prepare_broker() -> None:
@@ -82,12 +108,35 @@ def prepare_certificate() -> None:
 
 
 def main() -> None:
+    if DIRECTORY.is_symlink():
+        raise SystemExit("Refusing a symlinked secrets directory")
     DIRECTORY.mkdir(mode=0o700, parents=True, exist_ok=True)
+    protect(DIRECTORY, 0o700)
+    mounts = DIRECTORY / "mounts"
+    if mounts.is_symlink():
+        raise SystemExit("Refusing a symlinked mounts directory")
+    mounts.mkdir(mode=0o700, exist_ok=True)
+    protect(mounts, 0o700)
+    for path in DIRECTORY.iterdir():
+        if path != mounts:
+            protect(path, 0o600)
     for name in ("matching", "events", "ledger", "auth", "grafana"):
         password(name)
+    for name in ("matching", "events", "ledger", "auth"):
+        password(name + "_monitor")
     prepare_broker()
     prepare_certificate()
+    for path in DIRECTORY.iterdir():
+        if path != mounts:
+            protect(path, 0o600)
+    for name in ("matching_monitor", "events_monitor", "ledger_monitor", "auth_monitor", "grafana"):
+        mount_copy(DIRECTORY / f"{name}.secret")
+    mount_copy(DIRECTORY / "rabbitmq.json")
 
 
 if __name__ == "__main__":
-    main()
+    previous = os.umask(0o077)
+    try:
+        main()
+    finally:
+        os.umask(previous)

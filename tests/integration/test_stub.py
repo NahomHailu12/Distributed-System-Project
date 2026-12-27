@@ -14,10 +14,25 @@ COMPOSE = Path(__file__).resolve().parents[2] / "infra/compose"
 
 @pytest.fixture
 def stub(monkeypatch):
+    monkeypatch.setenv("FREIGHT_LAB_STUBS", "1")
     for line in (COMPOSE.parent / "config/base.env").read_text().splitlines():
         key, value = line.split("=", 1)
         monkeypatch.setenv(key, value)
+    monkeypatch.setenv("FREIGHT_ENV", "lab")
     return runpy.run_path(str(COMPOSE / "stub.py"))
+
+
+@pytest.mark.req("T03")
+@pytest.mark.parametrize(("environment", "enabled"), [("development", "1"), ("lab", "0")])
+def test_bypass_requires_lab_opt_in(monkeypatch, environment, enabled):
+    for line in (COMPOSE.parent / "config/base.env").read_text().splitlines():
+        key, value = line.split("=", 1)
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("FREIGHT_ENV", environment)
+    monkeypatch.setenv("FREIGHT_LAB_STUBS", enabled)
+    module = runpy.run_path(str(COMPOSE / "stub.py"))
+    assert not module["LAB"]
+    assert not module["registration"]("stub", 8000)["Tags"]
 
 
 @pytest.mark.req("LLD-8.6")
@@ -27,6 +42,7 @@ def test_registration_contract(stub):
     assert public["ID"] != internal["ID"]
     assert public["Address"] == internal["Address"]
     assert "traefik.enable=true" in public["Tags"]
+    assert "freight.lab-stub" in public["Tags"]
     assert not internal["Tags"]
     assert not any("internal" in tag or "middleware" in tag for tag in public["Tags"])
     for service in (public, internal):
@@ -54,7 +70,8 @@ def test_listener_boundaries(stub, role):
                 with urlopen(base + "/metrics", timeout=2) as response:
                     assert b"freight_stub_requests_total 0" in response.read()
             for path, allowed in [
-                ("/api/v1/loads", "public"),
+                ("/_lab/api/v1/loads", "public"),
+                ("/api/v1/loads", "never"),
                 ("/internal/v1/holds", "internal"),
                 ("/verify", "edge"),
             ]:

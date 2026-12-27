@@ -32,6 +32,7 @@ def screenshot(browser, evidence):
 
 
 def main():
+    started = time.monotonic()
     parser = argparse.ArgumentParser()
     parser.add_argument("--cached", action="store_true", help="Use locally cached images")
     parser.add_argument("--browser", type=Path, help="Chromium executable for Consul UI evidence")
@@ -43,6 +44,7 @@ def main():
     os.environ.update(
         FREIGHT_TEST_PROJECT=project,
         FREIGHT_MONITORING="1",
+        FREIGHT_LAB_STUBS="1",
         FREIGHT_FAULT_TESTS="1",
         FREIGHT_HTTP_PORT="18080",
         FREIGHT_HTTPS_PORT="18443",
@@ -68,10 +70,12 @@ def main():
     os.environ["COMPOSE_PARALLEL_LIMIT"] = "2"
     subprocess.run([sys.executable, "scripts/check_image_pins.py"], check=True)
     subprocess.run([sys.executable, "scripts/prepare_core.py"], check=True)
+    pull = 0.0
     if not args.cached:
         start = time.monotonic()
         subprocess.run([*compose, "pull", "--quiet"], check=True)
-        print(f"Image pull {time.monotonic() - start:.2f}s", flush=True)
+        pull = time.monotonic() - start
+        print(f"Image pull {pull:.2f}s", flush=True)
     start = time.monotonic()
     try:
         subprocess.run(
@@ -88,11 +92,12 @@ def main():
                 stderr=subprocess.STDOUT,
                 timeout=600 - (time.monotonic() - start),
             )
-        print((evidence / "tests.txt").read_text(), flush=True)
         elapsed = time.monotonic() - start
+        print((evidence / "tests.txt").read_text(), flush=True)
         print(f"Startup and tests {elapsed:.2f}s", flush=True)
         (evidence / "timing.txt").write_text(
-            f"Startup {startup:.2f}s\nStartup and tests {elapsed:.2f}s\n"
+            f"Image pull {pull:.2f}s\nStartup {startup:.2f}s\n"
+            f"Startup and tests {elapsed:.2f}s\n"
         )
         if args.browser:
             screenshot(args.browser, evidence)
@@ -127,7 +132,13 @@ def main():
             with (evidence / "services.txt").open("w") as output:
                 subprocess.run([*compose, "ps", "-a"], stdout=output, check=True)
         finally:
-            subprocess.run([*compose, "down"], check=True)
+            try:
+                subprocess.run([*compose, "down"], check=True)
+            finally:
+                total = time.monotonic() - started
+                with (evidence / "timing.txt").open("a") as output:
+                    print(f"Full smoke workflow {total:.2f}s", file=output)
+                print(f"Full smoke workflow {total:.2f}s", flush=True)
 
 
 if __name__ == "__main__":

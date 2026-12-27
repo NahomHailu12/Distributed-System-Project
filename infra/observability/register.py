@@ -1,6 +1,7 @@
 """Register lab exporters with the local Consul agent."""
 
 import json
+import time
 from urllib.request import Request, urlopen
 
 EXPORTERS = {
@@ -14,9 +15,14 @@ EXPORTERS = {
 }
 
 
-def main():
+def reconcile():
+    with urlopen("http://consul:8500/v1/agent/services", timeout=5) as response:
+        registered = json.load(response)
     for name, port in EXPORTERS.items():
+        if name in registered:
+            continue
         service = {
+            "ID": name,
             "Name": name,
             "Address": name,
             "Port": port,
@@ -33,6 +39,15 @@ def main():
         )
         with urlopen(request, timeout=10):
             pass
+
+
+def main():
+    while True:
+        try:
+            reconcile()
+        except OSError as error:
+            print(f"Consul unavailable, retrying: {error}")
+        time.sleep(3)
 
 
 if __name__ == "__main__":

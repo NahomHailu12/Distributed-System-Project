@@ -2,6 +2,7 @@ name: freight
 x-profiles: &profiles [core, obs, full]
 x-monitoring: &monitoring
   profiles: [obs, full]
+  restart: unless-stopped
 x-exporter: &exporter
   <<: *monitoring
   image: prometheuscommunity/postgres-exporter:v0.17.1
@@ -11,6 +12,7 @@ x-migrate: &migrate
   volumes: [./migrate.sh:/app/migrate.sh:ro]
   entrypoint: [sh, /app/migrate.sh]
 x-postgres: &postgres
+  restart: unless-stopped
   image: postgres:16-alpine
   profiles: *profiles
   healthcheck:
@@ -20,8 +22,11 @@ x-postgres: &postgres
     timeout: 8s
     retries: 20
 x-stub: &stub
+  restart: unless-stopped
   image: python:3.12-alpine
   profiles: *profiles
+  environment:
+    FREIGHT_LAB_STUBS: ${FREIGHT_LAB_STUBS:-0}
   env_file:
     - ../config/base.env
     - ../config/lab.env
@@ -65,6 +70,7 @@ services:
     volumes: [auth_data:/var/lib/postgresql/data]
 
   redis:
+    restart: unless-stopped
     image: redis:7.4-alpine
     profiles: *profiles
     command: [redis-server, --maxmemory, 64mb, --maxmemory-policy, allkeys-lru]
@@ -75,6 +81,7 @@ services:
       retries: 10
 
   rabbitmq:
+    restart: unless-stopped
     image: rabbitmq:3.13.7-management
     profiles: *profiles
     init: true
@@ -96,6 +103,7 @@ services:
       retries: 20
 
   consul:
+    restart: unless-stopped
     image: hashicorp/consul:1.20.6
     profiles: *profiles
     command: [agent, -dev, -client=0.0.0.0, -ui, -bind=0.0.0.0]
@@ -125,6 +133,7 @@ services:
         condition: service_completed_successfully
     environment:
       EDGE_AUTH_STUB: "true"
+      FREIGHT_LAB_STUBS: ${FREIGHT_LAB_STUBS:-0}
 
   traefik:
     image: traefik:v3.7.14
@@ -139,6 +148,7 @@ services:
       - --entrypoints.websecure.http.tls=true
       - --providers.consulcatalog.endpoint.address=consul:8500
       - --providers.consulcatalog.exposedbydefault=false
+      - --providers.consulcatalog.constraints=Tag(`freight.lab-stub`)
       - --providers.consulcatalog.refreshinterval=1s
       - --providers.consulcatalog.strictchecks=passing
       - --providers.file.directory=/etc/traefik/dynamic
@@ -158,25 +168,25 @@ services:
   matching-migrate:
     <<: *migrate
     environment: {PGHOST: matching-db, POSTGRES_DB: matching_db}
-    secrets: [matching_password]
+    secrets: [matching_password, matching_monitor_password]
     depends_on:
       matching-db: {condition: service_healthy}
   events-migrate:
     <<: *migrate
     environment: {PGHOST: events-db, POSTGRES_DB: events_db}
-    secrets: [events_password]
+    secrets: [events_password, events_monitor_password]
     depends_on:
       events-db: {condition: service_healthy}
   ledger-migrate:
     <<: *migrate
     environment: {PGHOST: ledger-db, POSTGRES_DB: ledger_db}
-    secrets: [ledger_password]
+    secrets: [ledger_password, ledger_monitor_password]
     depends_on:
       ledger-db: {condition: service_healthy}
   auth-migrate:
     <<: *migrate
     environment: {PGHOST: auth-db, POSTGRES_DB: auth_db}
-    secrets: [auth_password]
+    secrets: [auth_password, auth_monitor_password]
     depends_on:
       auth-db: {condition: service_healthy}
 
@@ -184,7 +194,7 @@ services:
     <<: *monitoring
     image: python:3.12-alpine
     volumes: [../observability/register.py:/app/register.py:ro]
-    command: [python, /app/register.py]
+    command: [python, -u, /app/register.py]
     depends_on:
       consul: {condition: service_healthy}
   prometheus:
@@ -192,10 +202,11 @@ services:
     image: prom/prometheus:v3.5.0
     volumes:
       - ../observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../observability/alerts.yml:/etc/prometheus/alerts.yml:ro
       - prometheus_data:/prometheus
     ports: ["127.0.0.1:${FREIGHT_PROMETHEUS_PORT:-9090}:9090"]
     depends_on:
-      register-exporters: {condition: service_completed_successfully}
+      register-exporters: {condition: service_started}
   grafana:
     <<: *monitoring
     image: grafana/grafana:11.6.1
@@ -211,11 +222,12 @@ services:
   cadvisor:
     <<: *monitoring
     image: ghcr.io/google/cadvisor:0.56.2
-    command: [--docker_only=true, --housekeeping_interval=10s]
+    command: [--docker_only=true, --housekeeping_interval=10s, --enable_metrics=cpu,memory, --store_container_labels=false]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
     volumes:
-      - /:/rootfs:ro
       - /sys:/sys:ro
-      - /var/lib/docker:/var/lib/docker:ro
+      - /var/lib/docker/image:/rootfs/var/lib/docker/image:ro
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - ${FREIGHT_CONTAINERD_SOCKET:-/run/containerd/containerd.sock}:/run/containerd/containerd.sock:ro
   redis-exporter:
@@ -227,38 +239,38 @@ services:
     <<: *exporter
     environment:
       DATA_SOURCE_URI: matching-db:5432/matching_db?sslmode=disable
-      DATA_SOURCE_USER: postgres
-      DATA_SOURCE_PASS_FILE: /run/secrets/matching_password
-    secrets: [matching_password]
+      DATA_SOURCE_USER: freight_monitor
+      DATA_SOURCE_PASS_FILE: /run/secrets/matching_monitor_password
+    secrets: [matching_monitor_password]
     depends_on:
-      matching-db: {condition: service_healthy}
+      matching-migrate: {condition: service_completed_successfully}
   events-exporter:
     <<: *exporter
     environment:
       DATA_SOURCE_URI: events-db:5432/events_db?sslmode=disable
-      DATA_SOURCE_USER: postgres
-      DATA_SOURCE_PASS_FILE: /run/secrets/events_password
-    secrets: [events_password]
+      DATA_SOURCE_USER: freight_monitor
+      DATA_SOURCE_PASS_FILE: /run/secrets/events_monitor_password
+    secrets: [events_monitor_password]
     depends_on:
-      events-db: {condition: service_healthy}
+      events-migrate: {condition: service_completed_successfully}
   ledger-exporter:
     <<: *exporter
     environment:
       DATA_SOURCE_URI: ledger-db:5432/ledger_db?sslmode=disable
-      DATA_SOURCE_USER: postgres
-      DATA_SOURCE_PASS_FILE: /run/secrets/ledger_password
-    secrets: [ledger_password]
+      DATA_SOURCE_USER: freight_monitor
+      DATA_SOURCE_PASS_FILE: /run/secrets/ledger_monitor_password
+    secrets: [ledger_monitor_password]
     depends_on:
-      ledger-db: {condition: service_healthy}
+      ledger-migrate: {condition: service_completed_successfully}
   auth-exporter:
     <<: *exporter
     environment:
       DATA_SOURCE_URI: auth-db:5432/auth_db?sslmode=disable
-      DATA_SOURCE_USER: postgres
-      DATA_SOURCE_PASS_FILE: /run/secrets/auth_password
-    secrets: [auth_password]
+      DATA_SOURCE_USER: freight_monitor
+      DATA_SOURCE_PASS_FILE: /run/secrets/auth_monitor_password
+    secrets: [auth_monitor_password]
     depends_on:
-      auth-db: {condition: service_healthy}
+      auth-migrate: {condition: service_completed_successfully}
 
 volumes:
   prometheus_data:
@@ -270,8 +282,16 @@ volumes:
   rabbit_data:
 
 secrets:
+  matching_monitor_password:
+    file: ../../run/secrets/mounts/matching_monitor.secret
+  events_monitor_password:
+    file: ../../run/secrets/mounts/events_monitor.secret
+  ledger_monitor_password:
+    file: ../../run/secrets/mounts/ledger_monitor.secret
+  auth_monitor_password:
+    file: ../../run/secrets/mounts/auth_monitor.secret
   grafana_password:
-    file: ../../run/secrets/grafana.secret
+    file: ../../run/secrets/mounts/grafana.secret
   matching_password:
     file: ../../run/secrets/matching.secret
   events_password:
@@ -281,7 +301,7 @@ secrets:
   auth_password:
     file: ../../run/secrets/auth.secret
   rabbitmq_definitions:
-    file: ../../run/secrets/rabbitmq.json
+    file: ../../run/secrets/mounts/rabbitmq.json
   gateway_cert:
     file: ../../run/secrets/gateway.pem
   gateway_key:

@@ -16,6 +16,7 @@ PUBLIC = int(os.environ["INFRA_STUB_PORT"])
 INTERNAL = int(os.environ["INFRA_STUB_INTERNAL_PORT"])
 CONSUL = os.environ["INFRA_CONSUL_URL"]
 EDGE = os.getenv("EDGE_AUTH_STUB") == "true"
+LAB = os.getenv("FREIGHT_ENV") == "lab" and os.getenv("FREIGHT_LAB_STUBS") == "1"
 STOP = threading.Event()
 START = time.monotonic()
 REQUESTS = 0
@@ -29,13 +30,14 @@ ROUTES = {
 
 def registration(name, port):
     tags = []
-    if name == "stub":
+    if name == "stub" and LAB:
         tags = [
+            "freight.lab-stub",
             "traefik.enable=true",
             f"traefik.http.services.stub.loadbalancer.server.port={PUBLIC}",
         ]
         for router, prefixes in ROUTES.items():
-            rule = " || ".join(f"PathPrefix(`/api/v1/{prefix}`)" for prefix in prefixes)
+            rule = " || ".join(f"PathPrefix(`/_lab/api/v1/{prefix}`)" for prefix in prefixes)
             tags.extend(
                 [
                     f"traefik.http.routers.{router}.rule={rule}",
@@ -96,7 +98,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if EDGE and path == "/verify":
+        if LAB and EDGE and path == "/verify":
             self.send_response(200)
             self.send_header("X-User-Id", "00000000-0000-4000-8000-000000000001")
             self.send_header("X-User-Roles", "SHIPPER")
@@ -107,16 +109,17 @@ class Handler(BaseHTTPRequestHandler):
 
         port = self.server.server_port
         available = path in ("/health", "/ready") or (
-            not EDGE
+            LAB
+            and not EDGE
             and (
-                (port == PUBLIC and path.startswith("/api/v1/"))
+                (port == PUBLIC and path.startswith("/_lab/api/v1/"))
                 or (port == INTERNAL and path.startswith("/internal/"))
             )
         )
         if not available:
             self.send_error(404)
             return
-        if path.startswith("/api/v1/"):
+        if path.startswith("/_lab/api/v1/"):
             with LOCK:
                 REQUESTS += 1
         body = json.dumps({"instance": INSTANCE, "port": port, "stub": True}).encode()

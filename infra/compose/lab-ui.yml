@@ -1,4 +1,7 @@
 # Used only by the isolated smoke run for Consul UI and health evidence.
 services:
+  # Keep the killed replica offline until the fault test explicitly restores it.
+  stub:
+    restart: "no"
   consul:
     ports: ["127.0.0.1:${FREIGHT_CONSUL_PORT:-18500}:8500"]

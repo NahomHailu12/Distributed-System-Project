@@ -14,7 +14,7 @@ import pytest
 PROJECT = os.getenv("FREIGHT_TEST_PROJECT", "")
 ROOT = Path(__file__).resolve().parents[2]
 CONSUL = f"http://127.0.0.1:{os.getenv('FREIGHT_CONSUL_PORT', '18500')}"
-GATEWAY = f"https://127.0.0.1:{os.getenv('FREIGHT_HTTPS_PORT', '443')}/api/v1/loads"
+GATEWAY = f"https://127.0.0.1:{os.getenv('FREIGHT_HTTPS_PORT', '443')}/_lab/api/v1/loads"
 
 
 def passing():
@@ -85,3 +85,33 @@ def test_failover(action, restore, limit):
         duration = time.monotonic() - recovery
         print(f"{action} converged={elapsed} seconds errors={errors} recovery={duration:.3f}s")
     assert elapsed is not None and elapsed <= limit, f"{action} exceeded {limit}s"
+
+
+@pytest.mark.skipif(
+    not PROJECT.startswith("freight-t03-smoke-"), reason="Requires isolated smoke project"
+)
+@pytest.mark.req("T03")
+def test_automatic_process_recovery():
+    target = f"{PROJECT}-edge-auth-1"
+
+    def state():
+        return subprocess.check_output(
+            ["docker", "inspect", "-f", "{{.RestartCount}} {{.State.Health.Status}}", target],
+            text=True,
+        ).split()
+
+    before, _ = state()
+    # Exit from inside the container so Docker treats this as a process exit.
+    subprocess.run(
+        ["docker", "exec", target, "python", "-c", "import os, signal; os.kill(1, signal.SIGTERM)"],
+        check=True,
+        timeout=15,
+    )
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        count, health = state()
+        if int(count) > int(before) and health == "healthy":
+            print("Docker restarted edge-auth automatically")
+            return
+        time.sleep(0.5)
+    pytest.fail("edge-auth did not restart and return to healthy status")

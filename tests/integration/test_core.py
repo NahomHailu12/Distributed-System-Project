@@ -145,14 +145,15 @@ print(json.dumps([passing("stub"), internal]))
         "audit/shipments",
         "audit/escrow",
     ):
-        with urlopen(f"{base}/api/v1/{prefix}", context=tls, timeout=4) as response:
+        with urlopen(f"{base}/_lab/api/v1/{prefix}", context=tls, timeout=4) as response:
             result = json.load(response)
             assert result["stub"] and result["port"] == 8000
             instances.add(result["instance"])
     assert instances == {s["ID"].removeprefix("stub-") for s in public}
-    with pytest.raises(HTTPError) as error:
-        urlopen(f"{base}/internal/v1/holds", context=tls, timeout=3)
-    assert error.value.code == 404
+    for path in ("/internal/v1/holds", "/api/v1/loads", "/api/v1/escrow", "/verify"):
+        with pytest.raises(HTTPError) as error:
+            urlopen(base + path, context=tls, timeout=3)
+        assert error.value.code == 404
     for line in compose("ps", "--format", "json").splitlines():
         container = json.loads(line)
         ports = container.get("Publishers") or []
@@ -197,6 +198,21 @@ def test_databases():
             "SELECT current_database()",
         )
         assert result.strip() == name + "_db"
+        role = compose(
+            "exec",
+            "-T",
+            name + "-db",
+            "psql",
+            "-U",
+            "postgres",
+            "-d",
+            name + "_db",
+            "-Atc",
+            "SELECT rolcanlogin AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR "
+            "rolreplication OR rolbypassrls) AND pg_has_role(oid, 'pg_monitor', 'member') "
+            "FROM pg_roles WHERE rolname='freight_monitor'",
+        )
+        assert role.strip() == "t"
 
 
 def broker_request(code):

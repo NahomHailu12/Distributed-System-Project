@@ -8,8 +8,9 @@ or the following commands in PowerShell.
 
 ```powershell
 python scripts/prepare_core.py
+$env:FREIGHT_LAB_STUBS = '1'
 docker compose -f infra/compose/docker-compose.yml --profile core up -d --wait
-curl.exe --cacert run/secrets/gateway.pem https://127.0.0.1/api/v1/loads
+curl.exe --cacert run/secrets/gateway.pem https://127.0.0.1/_lab/api/v1/loads
 docker compose -f infra/compose/docker-compose.yml --profile core down
 ```
 
@@ -20,10 +21,12 @@ uses the `admin` account and the password in `run/secrets/grafana.secret`.
 The lab configuration loads after `base.env`. Both rate-limit templates
 are available in Traefik and are inactive until T12 attaches them to routes.
 
-Each database has a one-shot job that authenticates and executes a SQL
-preflight. The temporary replicas wait for successful completion. The
-service owners should replace the preflight with their migration command
-when schemas land, keeping the `service_completed_successfully` dependency.
+Each database has a one-shot job that creates or updates its `freight_monitor`
+login and grants `pg_monitor`. The four passwords are independent. Exporters
+receive only their own monitoring password. The role can read operational
+statistics, including query information. It has no superuser or role creation
+privileges. Add domain migrations after this bootstrap and retain the
+`service_completed_successfully` dependency.
 
 ## T26 handoff
 
@@ -35,15 +38,18 @@ service `stub` uses port 8000 and the Traefik tags in `stub.py`. The
 of critical status. Deregister on SIGTERM. Query
 `/v1/health/service/stub?passing=true` for the healthy public instances.
 
-The matching, shipment and escrow prefixes return a stub instance ID.
-The temporary edge-auth endpoint `/verify` returns fixed development headers.
-ForwardAuth is disabled on the public routes until T12. Only the gateway
-publishes ports. The broker uses vhost `/` and user `freight`, with the local
+The lab stubs require both `FREIGHT_ENV=lab` and explicit opt-in with
+`FREIGHT_LAB_STUBS=1`. Only the `/_lab/api/v1/` routes bypass ForwardAuth.
+Traefik accepts only services tagged `freight.lab-stub`. The internal
+edge-auth `/verify` endpoint returns fixed headers only with the same opt-in.
+T12 must configure real routers with actual authentication and separate tags.
+The broker uses vhost `/` and user `freight`, with the local
 password in `run/secrets/rabbitmq.secret`.
 
 ## Tests
 
-Install pytest and PyYAML and run `python -m pytest -q tests/integration` for the
+Install pytest, PyYAML and `./libs/platform[drf]` for the combined suite.
+Run `python -m pytest -q tests/integration` for the
 configuration and listener tests. These use Compose's local config parser
 and Python loopback servers. To exercise the live stack, use a fresh,
 isolated project. The tests restart RabbitMQ and publish a retry message.
@@ -53,6 +59,7 @@ Run these commands with the default project stopped or alternate ports set.
 python scripts/prepare_core.py
 $env:FREIGHT_HTTPS_PORT = '18443'
 $env:FREIGHT_HTTP_PORT = '18080'
+$env:FREIGHT_LAB_STUBS = '1'
 docker compose -p freight-t03 -f infra/compose/docker-compose.yml --profile core up -d --wait
 $env:FREIGHT_TEST_PROJECT = 'freight-t03'
 python -m pytest -q -s tests/integration
@@ -69,6 +76,8 @@ fresh project, binds the gateway to 18080 and 18443, and uses loopback ports
 18500 for Consul, 19090 for Prometheus and 13000 for Grafana. It tests a
 failed migration, restarts RabbitMQ, kills and pauses a stub, then restores
 both replicas. Startup and testing must finish within 600 seconds. The
+timing file reports image pulls separately and includes an end-to-end
+measurement from setup through evidence collection and teardown. The
 script stops the project, retains its named volumes and writes evidence
 to `results/<project>/`.
 Pass `--browser "C:/Program Files/Google/Chrome/Application/chrome.exe"`
@@ -77,10 +86,42 @@ on Windows to capture the Consul instances page in the same directory.
 Prometheus discovers the two public stubs and seven infrastructure targets
 through Consul. The checks require actual PostgreSQL, Redis, RabbitMQ and
 cAdvisor samples, plus a Grafana query through the provisioned datasource.
-cAdvisor needs access to the Docker host's container metadata and cgroups.
+## Trusted lab boundary
+
+Run monitoring only on a dedicated, trusted lab host or disposable CI runner.
+cAdvisor reads cgroups and Docker image metadata and uses the Docker and
+containerd sockets. The host root and the full Docker data directory are
+excluded. Read-only socket mounts still allow API requests that can control
+the host and expose other workloads. Dropping capabilities and restricting
+metrics to CPU and memory reduce access but leave that socket risk in place.
 For an overlayfs host, set `FREIGHT_CONTAINERD_SOCKET` to the Docker engine's
 containerd socket if it differs from `/run/containerd/containerd.sock`.
 Use the full profile only in the local lab.
+
+On POSIX, setup enforces owner-only directories (0700) and private source
+files (0600). Non-root consumers need readable bind mounts under restrictive
+umasks. Only their mount copies use 0444 inside the private `mounts` directory.
+Windows relies on the user directory's access controls. Keep the entire
+secrets tree private and out of source control.
+
+## Recovery and remaining isolation work
+
+Long-running services use `unless-stopped` for process exits. Docker does
+not restart a process solely because a health check fails. Migration jobs
+run once. The smoke test checks an automatic edge-auth restart after a
+process exit. It separately disables stub restarts in the smoke override
+to measure routing convergence before the operator starts or unpauses the
+replica. The exporter registrar checks for missing entries every three
+seconds. The Consul restart test verifies that all nine targets recover.
+Prometheus evaluates a missing-target alert after one minute. Notification
+delivery requires a separate Alertmanager configuration.
+
+Consul runs in lab dev mode with a shared registration API. Before shared
+deployment, enable default-deny ACLs, issue separate scoped registration
+tokens per service and read-only tokens for discovery, and restrict agent
+access to the registration network. Verify that one service cannot modify
+another service's registration. A catalog tag is a routing filter, not an
+authorization boundary.
 
 On a memory-constrained laptop, use `core` for development and stop it
 before the smoke run. The smoke runner limits concurrent Compose operations

@@ -6,6 +6,7 @@ import os
 import subprocess
 import time
 from pathlib import Path
+from urllib.error import URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -48,6 +49,15 @@ def test_profile(profile):
         "events-exporter",
     } <= services.keys()
     assert all(p["host_ip"] == "127.0.0.1" for s in services.values() for p in s.get("ports", []))
+    for service, config in services.items():
+        assert config.get("restart", "no") == (
+            "no" if service.endswith("-migrate") else "unless-stopped"
+        )
+    mounts = services["cadvisor"]["volumes"]
+    assert all(m["read_only"] for m in mounts)
+    assert not {"/", "/var/lib/docker", "/var/run"} & {m["source"] for m in mounts}
+    assert "ALL" in services["cadvisor"]["cap_drop"]
+    assert any("freight.lab-stub" in arg for arg in services["traefik"]["command"])
 
 
 def query(base, expression, headers=None):
@@ -101,3 +111,48 @@ def test_monitoring():
     auth = base64.b64encode(f"admin:{password}".encode()).decode()
     base = GRAFANA + "/api/datasources/proxy/uid/freight-prometheus"
     assert len(query(base, "freight_stub_requests_total", {"Authorization": "Basic " + auth})) == 2
+    with urlopen(PROM + "/api/v1/rules", timeout=8) as response:
+        rules = json.load(response)["data"]["groups"]
+    assert any(rule["name"] == "MissingFreightTarget" for group in rules for rule in group["rules"])
+
+
+@pytest.mark.skipif(
+    os.getenv("FREIGHT_MONITORING") != "1" or not PROJECT.startswith("freight-t03-smoke-"),
+    reason="Requires isolated full-profile smoke project",
+)
+@pytest.mark.req("LLD-8.6")
+def test_registry_recovers_after_consul_restart():
+    consul = f"http://127.0.0.1:{os.environ['FREIGHT_CONSUL_PORT']}"
+    container = f"{PROJECT}-consul-1"
+    registrar = f"{PROJECT}-register-exporters-1"
+
+    def started(name):
+        return subprocess.check_output(["docker", "inspect", "-f", "{{.State.StartedAt}}", name])
+
+    def targets():
+        with urlopen(PROM + "/api/v1/targets", timeout=4) as response:
+            return {
+                item["labels"]["instance"]
+                for item in json.load(response)["data"]["activeTargets"]
+                if item["scrapePool"] == "consul" and item["health"] == "up"
+            }
+
+    expected = targets()
+    assert len(expected) == 9
+    before = started(container)
+    registrar_start = started(registrar)
+    subprocess.run(["docker", "restart", container], timeout=30, check=True)
+    assert started(container) != before
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        try:
+            with urlopen(consul + "/v1/agent/services", timeout=3) as response:
+                registered = json.load(response)
+            if expected <= registered.keys() and targets() == expected:
+                assert started(registrar) == registrar_start
+                print("Consul restored all nine targets without restarting the registrar")
+                return
+        except URLError:
+            pass
+        time.sleep(1)
+    pytest.fail("Consul did not recover the original exporter and stub registrations")

@@ -1,5 +1,6 @@
 """T03 checks that only read the workspace or use in-process test doubles."""
 
+import io
 import json
 import re
 import runpy
@@ -24,13 +25,20 @@ def test_exporter_discovery(monkeypatch):
     registrations = []
 
     def accept(request, timeout):
+        if isinstance(request, str):
+            assert request == "http://consul:8500/v1/agent/services"
+            return io.BytesIO(json.dumps({item["ID"]: item for item in registrations}).encode())
         assert request.full_url == "http://consul:8500/v1/agent/service/register"
         assert request.method == "PUT" and timeout > 0
         registrations.append(json.loads(request.data))
         return nullcontext()
 
-    monkeypatch.setitem(registry["main"].__globals__, "urlopen", accept)
-    registry["main"]()
+    monkeypatch.setitem(registry["reconcile"].__globals__, "urlopen", accept)
+    registry["reconcile"]()
+    registry["reconcile"]()
+    assert len(registrations) == 7
+    registrations.clear()
+    registry["reconcile"]()
     targets = {item["Name"]: item["Port"] for item in registrations}
     assert len(registrations) == len(targets) == 7
     assert targets == {
@@ -78,12 +86,51 @@ def test_data_sources_and_secrets():
     )
     for name in ("matching", "events", "ledger", "auth"):
         exporter = services[name + "-exporter"]
-        assert exporter["secrets"] == [name + "_password"]
-        assert exporter["environment"]["DATA_SOURCE_PASS_FILE"] == f"/run/secrets/{name}_password"
+        assert exporter["secrets"] == [name + "_monitor_password"]
+        assert exporter["environment"]["DATA_SOURCE_USER"] == "freight_monitor"
+        assert exporter["environment"]["DATA_SOURCE_PASS_FILE"] == (
+            f"/run/secrets/{name}_monitor_password"
+        )
+        assert exporter["depends_on"][name + "-migrate"]["condition"] == (
+            "service_completed_successfully"
+        )
         assert "command" not in exporter
         assert exporter["environment"]["DATA_SOURCE_URI"].startswith(f"{name}-db:5432/{name}_db?")
     assert "rabbitmq_prometheus" in (ROOT / "infra/compose/enabled_plugins").read_text()
     assert all(item["file"].startswith("../../run/secrets/") for item in config["secrets"].values())
+
+
+@pytest.mark.req("T03")
+def test_secret_permissions(monkeypatch, tmp_path):
+    import os
+    import stat
+
+    setup = runpy.run_path(str(ROOT / "scripts/prepare_core.py"))
+    directory = tmp_path / "secrets"
+    monkeypatch.setitem(setup["main"].__globals__, "DIRECTORY", directory)
+    old = os.umask(0o077)
+    try:
+        setup["main"]()
+        if os.name == "posix":
+            directory.chmod(0o755)
+            (directory / "matching.secret").chmod(0o644)
+        setup["main"]()
+    finally:
+        os.umask(old)
+    for name in ("matching", "events", "ledger", "auth"):
+        private = directory / f"{name}.secret"
+        monitor = directory / f"{name}_monitor.secret"
+        assert private.read_bytes() != monitor.read_bytes()
+        assert (directory / "mounts" / monitor.name).read_bytes() == monitor.read_bytes()
+    if os.name == "posix":
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+        assert stat.S_IMODE((directory / "mounts").stat().st_mode) == 0o700
+        assert all(
+            stat.S_IMODE(p.stat().st_mode) == 0o600 for p in directory.iterdir() if p.is_file()
+        )
+        assert all(
+            stat.S_IMODE(p.stat().st_mode) == 0o444 for p in (directory / "mounts").iterdir()
+        )
 
 
 @pytest.mark.req("T03")
@@ -102,7 +149,8 @@ def test_gateway_templates_and_ci():
     assert "deploy" in workflow["on"]["pull_request"]["branches"]
     job = workflow["jobs"]["smoke"]
     steps = job["steps"]
-    assert any(step.get("run") == "bash scripts/smoke-test.sh" for step in steps)
+    assert any("bash scripts/smoke-test.sh" in step.get("run", "") for step in steps)
+    assert any("./libs/platform[drf]" in step.get("run", "") for step in steps)
     assert any(step.get("if") == "always()" and "upload-artifact" in step["uses"] for step in steps)
     assert "docker.sock" not in (gateway / "dynamic.yml").read_text()
 
@@ -155,6 +203,7 @@ def test_smoke_deadline_and_cleanup(monkeypatch, tmp_path, elapsed, status, fail
         "FREIGHT_TEST_PROJECT",
         "FREIGHT_FAULT_TESTS",
         "FREIGHT_MONITORING",
+        "FREIGHT_LAB_STUBS",
         "FREIGHT_HTTP_PORT",
         "FREIGHT_HTTPS_PORT",
         "FREIGHT_CONSUL_PORT",
@@ -164,7 +213,7 @@ def test_smoke_deadline_and_cleanup(monkeypatch, tmp_path, elapsed, status, fail
     ):
         monkeypatch.delenv(key, raising=False)
     commands = []
-    times = iter([0, 10, 10, elapsed])
+    times = iter([0, 5, 15, 15, elapsed + 5, elapsed + 8])
     monkeypatch.setattr(scope["time"], "monotonic", lambda: next(times))
     monkeypatch.setattr(scope["subprocess"], "check_output", lambda *a, **kw: "")
 
@@ -186,3 +235,6 @@ def test_smoke_deadline_and_cleanup(monkeypatch, tmp_path, elapsed, status, fail
     assert startup[startup.index("-p") + 1].startswith("freight-t03-smoke-")
     assert commands[-1][-1] == "down" and commands[-1][:-1] == startup[: startup.index("up")]
     assert "--volumes" not in commands[-1]
+    timing = next(tmp_path.glob("results/*/timing.txt")).read_text()
+    assert f"Startup and tests {elapsed:.2f}s" in timing
+    assert f"Full smoke workflow {elapsed + 8:.2f}s" in timing
