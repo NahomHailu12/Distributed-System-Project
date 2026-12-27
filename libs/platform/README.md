@@ -141,9 +141,11 @@ from rest_framework.response import Response
 from freight_platform.audit import audit_action, audited, set_audit_resource
 from freight_platform.idempotency import idempotent
 
+
 def authorize_create_load(request):
     if request.user.role != "SHIPPER":
         raise PermissionDenied()
+
 
 @audit_action("LOAD_CREATE", "load")
 class CreateLoad(APIView):
@@ -245,7 +247,8 @@ from freight_platform.outbox import emit_event
 with transaction.atomic():
     # Write the load in this transaction.
     emit_event(
-        "load.cancelled", "matching",
+        "load.cancelled",
+        "matching",
         {"loadId": str(load.id), "shipperId": str(load.shipper_id), "reason": "SHIPPER"},
         "matching.events",
     )
@@ -318,8 +321,10 @@ in each worker after fork. Tests can inject the sleep function and clock.
 from freight_platform.pagination import paginate
 
 result = paginate(
-    authorized_queryset, limit=request.query_params.get("limit", 20),
-    cursor=request.query_params.get("cursor"), serialize=serialize_item,
+    authorized_queryset,
+    limit=request.query_params.get("limit", 20),
+    cursor=request.query_params.get("cursor"),
+    serialize=serialize_item,
 )
 ```
 
@@ -334,8 +339,11 @@ cursors raise a structured 400. Only forward navigation is specified.
 from freight_platform.metrics import PlatformMetrics
 
 FREIGHT_PLATFORM_METRICS = PlatformMetrics(
-    "matching", routes={"api/v1/loads"}, callers={"escrow-service"},
-    targets={"escrow"}, instances={"escrow-1", "escrow-2"},
+    "matching",
+    routes={"api/v1/loads"},
+    callers={"escrow-service"},
+    targets={"escrow"},
+    instances={"escrow-1", "escrow-2"},
 )
 ```
 
