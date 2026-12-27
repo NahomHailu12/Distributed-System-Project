@@ -93,7 +93,7 @@ cAdvisor reads cgroups and Docker image metadata and uses the Docker and
 containerd sockets. The host root and the full Docker data directory are
 excluded. Read-only socket mounts still allow API requests that can control
 the host and expose other workloads. Dropping capabilities and restricting
-metrics to CPU and memory reduce access but leave that socket risk in place.
+disk collection reduce access but leave that socket risk in place.
 For an overlayfs host, set `FREIGHT_CONTAINERD_SOCKET` to the Docker engine's
 containerd socket if it differs from `/run/containerd/containerd.sock`.
 Use the full profile only in the local lab.

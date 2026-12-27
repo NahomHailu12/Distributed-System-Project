@@ -105,15 +105,38 @@ def test_monitoring():
     assert len(query(PROM, "pg_up == 1")) == 4
     assert query(PROM, "redis_up == 1")
     assert query(PROM, "rabbitmq_build_info")
-    samples = query(PROM, 'container_memory_usage_bytes{name=~"' + PROJECT + '-stub-.*"}')
+    # A healthy scrape can precede cAdvisor's first sample for a new container.
+    deadline = time.monotonic() + 30
+    while True:
+        samples = query(PROM, 'container_memory_usage_bytes{name=~"' + PROJECT + '-stub-.*"}')
+        if len(samples) == 2 or time.monotonic() >= deadline:
+            break
+        time.sleep(1)
     if len(samples) != 2:
+        raw = subprocess.check_output(
+            [
+                "docker",
+                "exec",
+                f"{PROJECT}-stub-1",
+                "python",
+                "-c",
+                "from urllib.request import urlopen; "
+                "lines = urlopen('http://cadvisor:8080/metrics', timeout=5).read().splitlines(); "
+                "print(sorted({line.split(b'{')[0].split(b' ')[0].decode() for line in lines "
+                "if line.startswith(b'container_')}))",
+            ],
+            text=True,
+        )
+        print("cAdvisor metric names", raw)
+        print("Prometheus cAdvisor series", query(PROM, 'count({job="consul",service="cadvisor"})'))
         summary = [
             (s["metric"].get("id"), s["metric"].get("name"))
             for s in query(PROM, "container_memory_usage_bytes")
         ]
         print("cAdvisor memory series (id, name)", summary)
         subprocess.run(["docker", "logs", "--tail", "12", f"{PROJECT}-cadvisor-1"], check=False)
-    assert len(samples) == 2
+    assert {s["metric"]["name"] for s in samples} == {f"{PROJECT}-stub-1", f"{PROJECT}-stub-2"}
+    assert all(float(s["value"][1]) > 0 for s in samples)
     password = (ROOT / "run/secrets/grafana.secret").read_text().strip()
     auth = base64.b64encode(f"admin:{password}".encode()).decode()
     base = GRAFANA + "/api/datasources/proxy/uid/freight-prometheus"
