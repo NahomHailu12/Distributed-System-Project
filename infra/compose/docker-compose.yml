@@ -228,7 +228,7 @@ services:
     cap_drop: [ALL]
     volumes:
       - /sys:/sys:ro
-      - /var/lib/docker/image:/rootfs/var/lib/docker/image:ro
+      - /var/lib/docker/image:/var/lib/docker/image:ro
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - ${FREIGHT_CONTAINERD_SOCKET:-/run/containerd/containerd.sock}:/run/containerd/containerd.sock:ro
   redis-exporter:

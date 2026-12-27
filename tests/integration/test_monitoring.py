@@ -6,7 +6,6 @@ import os
 import subprocess
 import time
 from pathlib import Path
-from urllib.error import URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -160,7 +159,7 @@ def test_registry_recovers_after_consul_restart():
                 assert started(registrar) == registrar_start
                 print("Consul restored all nine targets without restarting the registrar")
                 return
-        except URLError:
+        except OSError:
             pass
         time.sleep(1)
     pytest.fail("Consul did not recover the original exporter and stub registrations")
