@@ -23,6 +23,15 @@ def _uuid(value):
         return None
 
 
+def _resource_id(value):
+    """Preserve text identifiers without accepting arbitrary objects or control characters."""
+    if isinstance(value, str | UUID) or type(value) is int:
+        text = str(value)
+        if text and len(text) <= 512 and text.isprintable():
+            return text
+    return None
+
+
 def _request(request):
     return getattr(request, "_request", request)
 
@@ -52,7 +61,7 @@ def audit_action(action: str, resource_type: str, *, resource_kwarg: str | None 
 def set_audit_resource(request, resource_id, *, on_behalf_of=None):
     """Supply a newly created resource ID or a verified on-behalf-of owner ID."""
     raw = _request(request)
-    raw._platform_audit_resource = _uuid(resource_id)
+    raw._platform_audit_resource = _resource_id(resource_id)
     raw._platform_audit_owner = _uuid(on_behalf_of)
 
 
@@ -76,7 +85,7 @@ def _insert(request, outcome, status, *, using, spec=None):
     resource = getattr(raw, "_platform_audit_resource", None)
     if resource is None and kwarg:
         match = getattr(raw, "resolver_match", None)
-        resource = _uuid(match.kwargs.get(kwarg)) if match else None
+        resource = _resource_id(match.kwargs.get(kwarg)) if match else None
     owner = getattr(raw, "_platform_audit_owner", None)
     detail = {"onBehalfOf": str(owner)} if owner else {}
     actor_id, role = actor_identity(request)
@@ -146,7 +155,7 @@ class AuditMiddleware:
             spec = _action_for(view_func, request.method)
             request._platform_audit_spec = spec
             if spec and spec[2]:
-                request._platform_audit_resource = _uuid(view_kwargs.get(spec[2]))
+                request._platform_audit_resource = _resource_id(view_kwargs.get(spec[2]))
 
     def _failure(self, request, status):
         if not getattr(request, "_platform_audit_spec", None):

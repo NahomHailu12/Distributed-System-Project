@@ -92,6 +92,10 @@ class JsonFormatter(logging.Formatter):
             "status": getattr(record, "status", getattr(record, "status_code", None)),
             "durationMs": getattr(record, "duration_ms", snapshot.get("durationMs")),
         }
+        if getattr(record, "failure_category", None) in {"unroutable", "publication_failed"}:
+            data["failureCategory"] = record.failure_category
+            if type(getattr(record, "outbox_id", None)) is int:
+                data["outboxId"] = record.outbox_id
         if getattr(record, "client_call", False):
             data["target"] = record.target
             data["attempts"] = record.attempts

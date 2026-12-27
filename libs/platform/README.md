@@ -1,7 +1,8 @@
 # Freight platform foundation
 
-This package supplies the T02 PR 1 error, correlation, JSON logging and health
-utilities. It targets Python 3.12. Install it from this directory with
+This package supplies the T02 errors, correlation, logging, health, audit,
+idempotency, events, workers, authentication, pagination and metrics utilities.
+It targets Python 3.12. Install it from this directory with
 `python -m pip install -e ".[drf]"` for Django/DRF integration, or use the
 `django` extra for Django alone. The core error and logging modules use the
 standard library.
@@ -134,14 +135,19 @@ Label each mutating view with its domain action and resource type. Apply
 `idempotent` outside `audited` so a replay does not create another audit row.
 
 ```python
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from freight_platform.audit import audit_action, audited, set_audit_resource
 from freight_platform.idempotency import idempotent
 
+def authorize_create_load(request):
+    if request.user.role != "SHIPPER":
+        raise PermissionDenied()
+
 @audit_action("LOAD_CREATE", "load")
 class CreateLoad(APIView):
-    @idempotent
+    @idempotent(authorize=authorize_create_load)
     @audited
     def post(self, request):
         # Create the load using the same database transaction.
@@ -149,6 +155,18 @@ class CreateLoad(APIView):
         set_audit_resource(request, load.id)
         return Response({"id": str(load.id)}, status=201)
 ```
+
+Every idempotent endpoint must supply an authorization callback. It runs inside
+the transaction before lookup or execution and again immediately before replay.
+For PostgreSQL permissions, use appropriate row locks held through the decision
+when revocation must serialize with the operation. A callback alone cannot
+prevent a revocation after the final check or coordinate external permissions. Check current
+object access in this callback, using the route arguments when needed. Return
+False or raise a permission exception on denial. The decorator passes
+`(request, *args, **kwargs)`. For `execute_idempotent`, pass
+`authorize=callable` accepting the request. Without a callback, existing
+responses are not replayed and the library returns 403. A callback that only
+checks the role is insufficient for an endpoint with object-level permissions.
 
 For an existing resource, pass `resource_kwarg="load_id"` to
 `audit_action`. Use `set_audit_resource` for a newly created UUID and, when
@@ -159,9 +177,14 @@ headers. The authenticated principal must expose a UUID `pk` and a
 stable UUID mapping in the service's authentication adapter.
 
 For a non-idempotent endpoint such as token issuance, use `audited` without
-`idempotent`. Never cache token responses. For a flow requiring a remote
-preflight outside the transaction, call `execute_idempotent(request,
-operation, using=...)` after the preflight. The operation must return a DRF
+`idempotent`. Never cache token responses. For M8, perform the state-dependent I1 check only for a new operation,
+inside the operation callback after the idempotency claim. A replay must not
+repeat a preflight that rejects the state changed by the original award.
+Keep the I1 call within the specified 300 ms budget without retries.
+This places the bounded call inside the local transaction. If deployment policy
+requires remote calls outside transactions, the service owner must design a
+replay-aware preflight protocol. External checks cannot be made atomic with the
+local database transaction. The operation must return a DRF
 JSON Response and perform its database writes on the same alias. Insert the
 success audit with `audit_success` inside the operation. External side effects
 are outside the transaction guarantee.
@@ -184,8 +207,196 @@ wrapped or explicitly call `audit_success` inside its business transaction.
 
 ### PostgreSQL tests
 
-Install the `drf` and `test` extras with `python -m pip install -e ".[drf,test]"`
+Install the `full` and `test` extras with `python -m pip install -e ".[full,test]"`
 from `libs/platform`. Set `FREIGHT_TEST_POSTGRES_DSN` to a disposable PostgreSQL database with
 permission to create schemas, then run
 `python -m pytest -q libs/platform/tests`. The integration tests create and
 drop a uniquely named schema. Without the variable, those tests are skipped.
+
+## Full platform installation
+
+Install `python -m pip install -e ".[full,test]"` from `libs/platform`.
+Use Python 3.12, Django 5, PostgreSQL 16 and RabbitMQ 3.13. The existing
+foundation-only extras remain available.
+
+Add `freight_platform.apps.FreightPlatformConfig` to `INSTALLED_APPS`.
+Run `python manage.py platform_migrate` in a one-shot migration container.
+It discovers and applies the platform and service migrations through Django.
+Configure service replicas to depend on successful completion of that container.
+Do not run migrations in replica entrypoints. A migration error propagates
+and makes the command exit unsuccessfully. Services with pre-existing common
+tables must reconcile their migration history before adopting the initial
+platform migration.
+
+Migration `0002_forward_only` adds an irreversible guard after the initial
+tables. Apply it in the normal one-shot migration job before running services.
+The existing `0001_initial` is unchanged for installations that already applied
+it. An installation still on 0001 remains reversible until 0002 is applied.
+Use a forward migration to repair schema changes.
+
+## Events and workers
+
+Insert the outbox row within the same database transaction as the business write.
+
+```python
+from django.db import transaction
+from freight_platform.outbox import emit_event
+
+with transaction.atomic():
+    # Write the load in this transaction.
+    emit_event(
+        "load.cancelled", "matching",
+        {"loadId": str(load.id), "shipperId": str(load.shipper_id), "reason": "SHIPPER"},
+        "matching.events",
+    )
+```
+
+The envelope includes the correlation ID from the request context. Supply
+`event_id` for deterministic timer events. The LLD event types and data fields
+are validated. Run `python manage.py run_outbox_publisher` as a separate
+worker. Set `FREIGHT_AMQP_URL_FILE` to the path of the broker URL secret.
+The publisher uses mandatory persistent messages, confirms, batches of 100,
+and 200 ms polling. Publication can be repeated after a crash before the
+database commit. Consumers must deduplicate.
+
+An unroutable event remains unsent and its attempt count increases. The
+publisher continues to later rows, including across batches, and retries the
+unroutable event on subsequent polls. Monitor these warnings and unsent rows.
+Provision a durable route for `reconciliation.mismatch` if its alerting or
+finance integration requires delivery. A confirmed unroutable message is never
+marked sent. Broker outages still stop the current publication pass.
+
+Event validation follows the LLD event tables. The frozen JSON schemas belong
+to T11 and must be checked against this validation once available. Dispute
+reasons are free text. Producers must exclude names and credentials from that
+text and other metadata. The validator rejects obvious credential patterns but
+cannot identify every secret in arbitrary text.
+
+Load the LLD broker definitions at broker startup, or explicitly call
+`declare_topology(channel)` during provisioning. Run a consumer with
+`python manage.py run_consumer escrow.q.in myservice.handlers.handle_event`.
+The handler accepts `(event, using)` and must use that database alias for
+all writes. The processed-event marker and handler run in one transaction.
+Acknowledgement follows commit. Failed deliveries are confirmed to the
+2-second retry queue, then to the DLQ on the third failure. A failed transfer
+leaves the original unacknowledged. Run workers under a supervisor to restart
+them after connection loss. Queue ordering is best preserved with one consumer
+per queue as specified by the LLD.
+
+## Token verification
+
+```python
+from freight_platform.jwt import JwksCache, TokenVerifier
+
+cache = JwksCache("http://auth-service/.well-known/jwks.json")
+FREIGHT_TOKEN_VERIFIER = TokenVerifier(cache, audience="freight-api")
+# Supply a callable returning an authenticated service principal from verified claims.
+FREIGHT_TOKEN_PRINCIPAL_FACTORY = make_principal
+REST_FRAMEWORK = {
+    "DEFAULT_AUTHENTICATION_CLASSES": ["freight_platform.authentication.BearerAuthentication"],
+    "EXCEPTION_HANDLER": "freight_platform.errors.drf_exception_handler",
+}
+```
+
+Use the configured internal JWKS address and `freight-internal` audience for
+internal listeners. The cache refreshes on unknown key IDs at most once per
+30 seconds. Known keys remain usable during an outage, while an unknown key
+fails closed. A successful refresh replaces the key set. The LLD specifies no
+time-based expiry for known keys. The principal factory owns stable actor UUID
+mapping and authorization remains the service's responsibility.
+
+At service startup, after configuration and before accepting traffic, call
+`cache.initialize(attempts=3, retry_delay=30)`. It returns False if no usable
+keys were loaded. Fail startup or keep the service unready and retry according
+to the deployment policy. This call can block during retries. Do not run it
+at module import time or in migration commands. In a prefork server initialize
+in each worker after fork. Tests can inject the sleep function and clock.
+
+## Keyset pagination
+
+```python
+from freight_platform.pagination import paginate
+
+result = paginate(
+    authorized_queryset, limit=request.query_params.get("limit", 20),
+    cursor=request.query_params.get("cursor"), serialize=serialize_item,
+)
+```
+
+The queryset must have `created_at` and a UUID or integer primary key.
+Ordering is descending on both fields. Apply authorization and filters before
+pagination. Cursors contain the last timestamp and primary key, and malformed
+cursors raise a structured 400. Only forward navigation is specified.
+
+## Metrics
+
+```python
+from freight_platform.metrics import PlatformMetrics
+
+FREIGHT_PLATFORM_METRICS = PlatformMetrics(
+    "matching", routes={"api/v1/loads"}, callers={"escrow-service"},
+    targets={"escrow"}, instances={"escrow-1", "escrow-2"},
+)
+```
+
+Add `freight_platform.metrics.MetricsMiddleware` to Django middleware.
+Register `django_prometheus` and include `django_prometheus.urls` for scraping.
+For django-prometheus request instrumentation, place
+`django_prometheus.middleware.PrometheusBeforeMiddleware` first and
+`django_prometheus.middleware.PrometheusAfterMiddleware` last in the middleware
+list. The platform middleware supplies the LLD's bounded service, route, method,
+status and caller labels alongside django-prometheus's standard instruments.
+Configure finite route patterns, verified caller names, targets and replica
+names from deployment configuration. Unknown routes and callers become
+`other`. Use `record_upstream`, `set_breaker`, `set_replica`,
+`record_edge`, and `set_queue_depth` from the relevant service adapters.
+Call `bind_jwks_cache(cache)` to expose the age of the last successful refresh.
+Pass the metrics object to `Consumer` for processing latency and retry
+counts. Breaker values are closed 0, half-open 1, open 2. The LLD names the
+upstream and edge counters and gauges. Additional HTTP, event and queue
+instruments use the names in `metrics.py` and Prometheus default histogram
+buckets. Set up Prometheus Python multiprocess collection for Gunicorn workers
+according to its deployment instructions, or scrape each worker separately.
+
+## Integration validation
+
+Run `python -m pytest -q libs/platform/tests` from the repository root.
+Set `FREIGHT_TEST_POSTGRES_DSN` to a disposable PostgreSQL database with
+schema-creation privileges. For the opt-in broker test, set
+`FREIGHT_TEST_AMQP_URL` to an **empty, disposable** RabbitMQ 3.13 vhost
+whose name starts with `freight-test-`. The test declares and deletes the
+LLD queues and exchanges in that vhost. Never point it at a shared broker.
+Use `python -m coverage run --source=freight_platform -m pytest ...` and
+`python -m coverage report --fail-under=80` for the library coverage gate.
+
+### Forward-only policy and operational limits
+
+The platform AppConfig rejects backward plans in Django's pre_migrate signal
+before standard migrate executes operations. Direct MigrationExecutor use,
+uninstalling the app, and manual SQL bypass this hook. Enforce forward-only
+deployment permissions and prohibit bypasses in service deployment tooling.
+Verify migration history against deployed artifacts before rollout. Existing
+0001 installations apply 0002; fresh installations apply both. The migration
+files must be included in the release. Never fake an initial migration without
+checking the actual schema.
+
+Outbox retry suppression is process-local, bounded to 4096 entries, and backs
+off from 1 to 60 seconds. Restart or eviction resets suppression. Database scans
+continue while rows are pending. A durable retry schedule would require a
+forward migration. The LLD specifies no consumer for reconciliation.mismatch.
+Mandatory publication therefore remains unsent until the owner supplies a route
+or approves a different delivery policy. No route is invented here.
+
+Retry publication is confirmed before acknowledging the original. A lost ack
+can duplicate the retry and create separate attempt lineages. The LLD specifies
+three attempts via the x-attempt header and does not define a global failure
+counter. Successful business effects are deduplicated transactionally. Global
+failure counting would require durable coordination and an agreed retention policy.
+
+Internal JWKS caches default to AUTH_KEYS_UNAVAILABLE. For edge-auth configure
+unavailable_code="AUTH_UNAVAILABLE" when constructing JwksCache.
+
+The T11 event schemas are not yet available. Confirm required fields,
+nullability, identifier formats, numeric bounds, timestamp formats, enums and
+additional-property rules against the frozen schemas. Free-text credential
+patterns are heuristic. Producers must exclude secrets and personal names.

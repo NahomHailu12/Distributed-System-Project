@@ -27,11 +27,12 @@ def _error(request, code, message, status):
     return Response(PlatformError(code, message, status).as_dict(), status=status)
 
 
-def execute_idempotent(request, operation: Callable, *, using: str = "default"):
+def execute_idempotent(request, operation: Callable, *, using: str = "default", authorize=None):
     """Run a JSON operation once in the same PostgreSQL transaction as its key.
 
     Call after authentication and any nontransactional preflight. The operation
-    must use the same database alias and return a DRF Response.
+    must use the same database alias and return a DRF Response. The authorization
+    callback must check current object access and return False or raise on denial.
     """
     from rest_framework.exceptions import APIException
     from rest_framework.renderers import JSONRenderer
@@ -56,6 +57,8 @@ def execute_idempotent(request, operation: Callable, *, using: str = "default"):
     path = request.path
     method = request.method
     with transaction.atomic(using=using):
+        if authorize is not None and authorize(request) is False:
+            return _error(request, "PERMISSION_DENIED", "Permission denied", 403)
         with connections[using].cursor() as cursor:
             # PostgreSQL waits on the unique index for an uncommitted duplicate.
             # A concurrent purge can remove a conflicting row before the SELECT.
@@ -87,6 +90,13 @@ def execute_idempotent(request, operation: Callable, *, using: str = "default"):
                     )
                 if status is None:
                     raise RuntimeError("Incomplete committed idempotency record")
+                if authorize is None:
+                    # The operation may contain object-level checks. Never replay
+                    # its response without an explicit current authorization check.
+                    return _error(request, "PERMISSION_DENIED", "Permission denied", 403)
+                # The unique-index conflict may have waited for another transaction.
+                if authorize(request) is False:
+                    return _error(request, "PERMISSION_DENIED", "Permission denied", 403)
                 # Django's PostgreSQL backend may return JSONB as text.
                 if isinstance(body, str):
                     body = json.loads(body)
@@ -127,14 +137,19 @@ def execute_idempotent(request, operation: Callable, *, using: str = "default"):
         return response
 
 
-def idempotent(view=None, *, using: str = "default"):
+def idempotent(view=None, *, using: str = "default", authorize=None):
     """Decorate a DRF handler whose business work belongs in one transaction."""
 
     def decorate(handler):
         @wraps(handler)
         def wrapped(self, request, *args, **kwargs):
             return execute_idempotent(
-                request, lambda: handler(self, request, *args, **kwargs), using=using
+                request,
+                lambda: handler(self, request, *args, **kwargs),
+                using=using,
+                authorize=(
+                    (lambda req: authorize(req, *args, **kwargs)) if authorize is not None else None
+                ),
             )
 
         return wrapped

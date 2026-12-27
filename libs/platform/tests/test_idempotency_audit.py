@@ -28,6 +28,37 @@ def test_canonical_body_hash():
         request_body_digest({"a": float("nan")})
 
 
+def test_replay_requires_current_object_access(clean_pg):
+    from freight_platform.idempotency import execute_idempotent
+
+    request = make_request()
+    access = [True]
+
+    def authorize(_):
+        return access[0]
+
+    assert (
+        execute_idempotent(
+            request, lambda: effect(request, clean_pg), using=clean_pg, authorize=authorize
+        ).status_code
+        == 201
+    )
+    access[0] = False
+    assert (
+        execute_idempotent(
+            request, lambda: pytest.fail("must not execute"), using=clean_pg, authorize=authorize
+        ).status_code
+        == 403
+    )
+    assert (
+        execute_idempotent(
+            request, lambda: pytest.fail("must not execute"), using=clean_pg
+        ).status_code
+        == 403
+    )
+    assert count(clean_pg, "effects") == 1
+
+
 @pytest.fixture(scope="module")
 def pg():
     dsn = os.getenv("FREIGHT_TEST_POSTGRES_DSN")
@@ -149,7 +180,10 @@ def test_twenty_concurrent_duplicates_have_one_effect(clean_pg):
             request = make_request(body={"weight": 10})
             barrier.wait(timeout=20)
             response = execute_idempotent(
-                request, lambda: effect(request, clean_pg), using=clean_pg
+                request,
+                lambda: effect(request, clean_pg),
+                using=clean_pg,
+                authorize=lambda request: None,
             )
             return response.status_code, response.data
         finally:
@@ -167,7 +201,12 @@ def test_mismatch_actor_isolation_and_path(clean_pg):
 
     def send(actor, body, path="/loads"):
         request = make_request(actor=actor, body=body, path=path)
-        return execute_idempotent(request, lambda: effect(request, clean_pg), using=clean_pg)
+        return execute_idempotent(
+            request,
+            lambda: effect(request, clean_pg),
+            using=clean_pg,
+            authorize=lambda request: None,
+        )
 
     assert send(ACTOR, {"a": 1, "b": 2}).status_code == 201
     assert send(ACTOR, {"b": 2, "a": 1}).status_code == 201
@@ -188,7 +227,10 @@ def test_concurrent_different_bodies_have_one_winner(clean_pg):
             request = make_request(body={"value": value})
             barrier.wait(timeout=20)
             return execute_idempotent(
-                request, lambda: effect(request, clean_pg), using=clean_pg
+                request,
+                lambda: effect(request, clean_pg),
+                using=clean_pg,
+                authorize=lambda request: None,
             ).status_code
         finally:
             connections[clean_pg].close()
@@ -204,7 +246,12 @@ def test_key_length_boundaries(clean_pg, key):
 
     request = make_request(key=key)
     assert (
-        execute_idempotent(request, lambda: effect(request, clean_pg), using=clean_pg).status_code
+        execute_idempotent(
+            request,
+            lambda: effect(request, clean_pg),
+            using=clean_pg,
+            authorize=lambda request: None,
+        ).status_code
         == 201
     )
 
@@ -214,7 +261,9 @@ def test_invalid_key_does_not_execute(clean_pg, key):
     from freight_platform.idempotency import execute_idempotent
 
     request = make_request(key=key)
-    response = execute_idempotent(request, lambda: effect(request, clean_pg), using=clean_pg)
+    response = execute_idempotent(
+        request, lambda: effect(request, clean_pg), using=clean_pg, authorize=lambda request: None
+    )
     assert response.status_code == 400
     assert count(clean_pg, "effects") == count(clean_pg, "idempotency_keys") == 0
 
@@ -223,7 +272,12 @@ def test_missing_actor_never_executes(clean_pg):
     from freight_platform.idempotency import execute_idempotent
 
     request = make_request(actor=None)
-    response = execute_idempotent(request, lambda: pytest.fail("must not execute"), using=clean_pg)
+    response = execute_idempotent(
+        request,
+        lambda: pytest.fail("must not execute"),
+        using=clean_pg,
+        authorize=lambda request: None,
+    )
     assert response.status_code == 401
     assert count(clean_pg, "idempotency_keys") == 0
 
@@ -233,7 +287,12 @@ def test_non_json_body_is_rejected(clean_pg):
 
     request = make_request()
     request._request.META["CONTENT_TYPE"] = "text/plain"
-    response = execute_idempotent(request, lambda: pytest.fail("must not execute"), using=clean_pg)
+    response = execute_idempotent(
+        request,
+        lambda: pytest.fail("must not execute"),
+        using=clean_pg,
+        authorize=lambda request: None,
+    )
     assert response.status_code == 415
 
 
@@ -248,17 +307,27 @@ def test_exception_and_server_failure_roll_back_and_allow_retry(clean_pg):
         raise RuntimeError("failure")
 
     with pytest.raises(RuntimeError, match="failure"):
-        execute_idempotent(request, fail, using=clean_pg)
+        execute_idempotent(request, fail, using=clean_pg, authorize=lambda request: None)
     assert count(clean_pg, "effects") == count(clean_pg, "audit_log") == 0
 
     def unavailable():
         effect(request, clean_pg)
         return Response({"error": "unavailable"}, status=503)
 
-    assert execute_idempotent(request, unavailable, using=clean_pg).status_code == 503
+    assert (
+        execute_idempotent(
+            request, unavailable, using=clean_pg, authorize=lambda request: None
+        ).status_code
+        == 503
+    )
     assert count(clean_pg, "idempotency_keys") == count(clean_pg, "effects") == 0
     assert (
-        execute_idempotent(request, lambda: effect(request, clean_pg), using=clean_pg).status_code
+        execute_idempotent(
+            request,
+            lambda: effect(request, clean_pg),
+            using=clean_pg,
+            authorize=lambda request: None,
+        ).status_code
         == 201
     )
 
@@ -273,8 +342,10 @@ def test_failed_response_rolls_back_effect_and_replays(clean_pg):
         effect(request, clean_pg)
         return Response({"error": "conflict"}, status=409)
 
-    first = execute_idempotent(request, conflict, using=clean_pg)
-    replay = execute_idempotent(request, lambda: pytest.fail("must replay"), using=clean_pg)
+    first = execute_idempotent(request, conflict, using=clean_pg, authorize=lambda request: None)
+    replay = execute_idempotent(
+        request, lambda: pytest.fail("must replay"), using=clean_pg, authorize=lambda request: None
+    )
     assert (
         (first.status_code, first.data)
         == (replay.status_code, replay.data)
@@ -293,8 +364,10 @@ def test_platform_error_replays_without_business_writes(clean_pg):
         effect(request, clean_pg)
         raise PlatformError("ALREADY_AWARDED", "Load already awarded", 409)
 
-    first = execute_idempotent(request, conflict, using=clean_pg)
-    replay = execute_idempotent(request, lambda: pytest.fail("must replay"), using=clean_pg)
+    first = execute_idempotent(request, conflict, using=clean_pg, authorize=lambda request: None)
+    replay = execute_idempotent(
+        request, lambda: pytest.fail("must replay"), using=clean_pg, authorize=lambda request: None
+    )
     assert first.status_code == replay.status_code == 409
     assert first.data == replay.data
     assert first.data["error"] == "ALREADY_AWARDED"
@@ -324,8 +397,10 @@ def test_drf_errors_replay_without_business_writes(clean_pg, kind):
         effect(request, clean_pg)
         raise error
 
-    first = execute_idempotent(request, fail, using=clean_pg)
-    replay = execute_idempotent(request, lambda: pytest.fail("must replay"), using=clean_pg)
+    first = execute_idempotent(request, fail, using=clean_pg, authorize=lambda request: None)
+    replay = execute_idempotent(
+        request, lambda: pytest.fail("must replay"), using=clean_pg, authorize=lambda request: None
+    )
     assert first.status_code == replay.status_code == status
     assert first.data == replay.data
     assert count(clean_pg, "effects") == count(clean_pg, "audit_log") == 0
@@ -344,7 +419,7 @@ def test_drf_error_does_not_poison_outer_atomic_request(clean_pg, monkeypatch):
         raise ValidationError("invalid")
 
     with transaction.atomic(using=clean_pg):
-        response = execute_idempotent(request, fail, using=clean_pg)
+        response = execute_idempotent(request, fail, using=clean_pg, authorize=lambda request: None)
         assert response.status_code == 400
         assert not transaction.get_rollback(using=clean_pg)
     assert count(clean_pg, "idempotency_keys") == 1
@@ -356,12 +431,22 @@ def test_outer_rollback_removes_effect_key_and_audit(clean_pg):
 
     request = make_request()
     with transaction.atomic(using=clean_pg):
-        execute_idempotent(request, lambda: effect(request, clean_pg), using=clean_pg)
+        execute_idempotent(
+            request,
+            lambda: effect(request, clean_pg),
+            using=clean_pg,
+            authorize=lambda request: None,
+        )
         transaction.set_rollback(True, using=clean_pg)
     assert count(clean_pg, "effects") == count(clean_pg, "audit_log") == 0
     assert count(clean_pg, "idempotency_keys") == 0
     assert (
-        execute_idempotent(request, lambda: effect(request, clean_pg), using=clean_pg).status_code
+        execute_idempotent(
+            request,
+            lambda: effect(request, clean_pg),
+            using=clean_pg,
+            authorize=lambda request: None,
+        ).status_code
         == 201
     )
 
@@ -373,7 +458,10 @@ def test_purge_only_removes_old_keys(clean_pg):
     for key in ("old-key-1", "new-key-1"):
         request = make_request(key=key)
         execute_idempotent(
-            request, lambda request=request: effect(request, clean_pg), using=clean_pg
+            request,
+            lambda request=request: effect(request, clean_pg),
+            using=clean_pg,
+            authorize=lambda request: None,
         )
     with connections[clean_pg].cursor() as cursor:
         cursor.execute(
@@ -412,7 +500,7 @@ def audit_client(clean_pg):
         authentication_classes = [TestAuthentication]
         permission_classes = []
 
-        @idempotent(using=clean_pg)
+        @idempotent(using=clean_pg, authorize=lambda request, **kwargs: None)
         @audited(using=clean_pg)
         def post(self, request, load_id):
             if request.data.get("deny"):
@@ -504,4 +592,72 @@ def test_audit_schema_and_no_sensitive_data(audit_client, clean_pg):
     assert anonymous_row[1:3] == (None, None)
     assert anonymous_row[6:8] == ("DENIED", 401)
     assert "secret-password" not in str(rows) and "secret-token" not in str(rows)
+    assert count(clean_pg, "effects") == 1
+
+
+def test_replay_revoked_during_postgres_conflict(clean_pg):
+    from threading import Event
+    from time import monotonic, sleep
+
+    from django.db import connections
+    from freight_platform.idempotency import execute_idempotent
+    from test_idempotency_audit import count, effect, make_request
+
+    entered, release, checked = Event(), Event(), Event()
+    allowed = [True]
+    pid = []
+
+    def first():
+        try:
+            request = make_request()
+
+            def operation():
+                result = effect(request, clean_pg)
+                entered.set()
+                assert release.wait(20)
+                return result
+
+            return execute_idempotent(request, operation, using=clean_pg).status_code
+        finally:
+            connections[clean_pg].close()
+
+    def duplicate():
+        try:
+            with connections[clean_pg].cursor() as cursor:
+                cursor.execute("SELECT pg_backend_pid()")
+                pid.append(cursor.fetchone()[0])
+
+            def authorize(_):
+                result = allowed[0]
+                checked.set()
+                return result
+
+            return execute_idempotent(
+                make_request(),
+                lambda: pytest.fail("duplicate effect"),
+                using=clean_pg,
+                authorize=authorize,
+            ).status_code
+        finally:
+            connections[clean_pg].close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        winner = pool.submit(first)
+        try:
+            assert entered.wait(10)
+            loser = pool.submit(duplicate)
+            assert checked.wait(10)
+            deadline = monotonic() + 10
+            while True:
+                with connections[clean_pg].cursor() as cursor:
+                    cursor.execute("SELECT cardinality(pg_blocking_pids(%s))", [pid[0]])
+                    if cursor.fetchone()[0]:
+                        break
+                assert monotonic() < deadline, "duplicate never blocked on the unique key"
+                sleep(0.02)
+            allowed[0] = False
+        finally:
+            release.set()
+        assert winner.result(timeout=10) == 201
+        assert loser.result(timeout=10) == 403
     assert count(clean_pg, "effects") == 1
