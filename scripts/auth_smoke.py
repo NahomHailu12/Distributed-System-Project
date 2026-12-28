@@ -154,20 +154,39 @@ def verify_routes():
 
 
 def check_limit():
-    for i in (1, 2):
-        assert request(TOKEN, {}, headers={"X-Forwarded-For": f"192.0.2.{i}"})[0] == 429
-    # A request from inside the private network has its own source address.
-    code = """import http.client, json, socket, ssl, sys
-cert, body = json.load(sys.stdin)
+    # Keep the burst independent of the time spent hashing the nine real logins.
+    # Each replica has a distinct source IP on the private Compose network.
+    code = """import http.client, json, socket, ssl, sys, time
+cert, body, count = json.load(sys.stdin)
 ctx = ssl.create_default_context(cadata=cert)
 conn = http.client.HTTPSConnection('localhost', context=ctx, timeout=5)
 conn.sock = ctx.wrap_socket(socket.create_connection(('traefik',443), timeout=5),
                             server_hostname='localhost')
-conn.request('POST','/api/v1/auth/token',json.dumps(body),{'Content-Type':'application/json'})
-print(conn.getresponse().status)"""
-    data = json.dumps([CERT.read_text(), grant("matching-service", True)]).encode()
-    assert compose("exec", "-T", "auth-service", "python", "-c", code, stdin=data) == "200"
-    print("A1 requests 11 and 12: 429 despite spoofed headers. Separate IP: 200.")
+start = time.monotonic()
+statuses = []
+for i in range(count):
+    conn.request('POST', '/api/v1/auth/token', json.dumps(body),
+                 {'Content-Type':'application/json', 'X-Forwarded-For':f'192.0.2.{i+1}'})
+    response = conn.getresponse()
+    statuses.append(response.status)
+    response.read()
+print(json.dumps([statuses, time.monotonic() - start]))"""
+
+    def probe(index, body, count):
+        data = json.dumps([CERT.read_text(), body, count]).encode()
+        result = compose(
+            "exec", "-T", "--index", index, "auth-service", "python", "-c", code, stdin=data
+        )
+        return json.loads(result)
+
+    statuses, elapsed = probe("1", {}, 12)
+    assert statuses == [400] * 10 + [429, 429], statuses
+    assert elapsed < 6
+    assert probe("2", grant("matching-service", True), 1)[0] == [200]
+    print(
+        f"A1 burst {elapsed:.2f}s. Requests 11 and 12: 429 despite spoofed headers. "
+        "Separate IP: 200."
+    )
 
 
 def verify_grants():
