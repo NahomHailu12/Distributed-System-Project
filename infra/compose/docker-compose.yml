@@ -229,8 +229,18 @@ services:
     volumes:
       - /sys:/sys:ro
       - /var/lib/docker/image:/var/lib/docker/image:ro
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-      - ${FREIGHT_CONTAINERD_SOCKET:-/run/containerd/containerd.sock}:/run/containerd/containerd.sock:ro
+      - type: bind
+        source: ${FREIGHT_DOCKER_SOCKET:-/var/run/docker.sock}
+        target: /var/run/docker.sock
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FREIGHT_CONTAINERD_SOCKET:-/run/containerd/containerd.sock}
+        target: /run/containerd/containerd.sock
+        read_only: true
+        bind:
+          create_host_path: false
   redis-exporter:
     <<: *monitoring
     image: oliver006/redis_exporter:v1.67.0

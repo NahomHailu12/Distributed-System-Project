@@ -94,9 +94,27 @@ containerd sockets. The host root and the full Docker data directory are
 excluded. Read-only socket mounts still allow API requests that can control
 the host and expose other workloads. Dropping capabilities and restricting
 disk collection reduce access but leave that socket risk in place.
-For an overlayfs host, set `FREIGHT_CONTAINERD_SOCKET` to the Docker engine's
-containerd socket if it differs from `/run/containerd/containerd.sock`.
-Use the full profile only in the local lab.
+
+For `obs` and `full`, cAdvisor defaults to the host sockets
+`/var/run/docker.sock` and `/run/containerd/containerd.sock`. If Docker
+manages its own containerd, check the daemon's `--containerd` setting or
+startup log for the address it uses. A common alternative is
+`/var/run/docker/containerd/containerd.sock`. Use the socket for the same
+Docker engine that runs the lab, even if another containerd socket exists.
+
+Set the paths that differ in the ignored `infra/compose/.env` file or export
+them in your shell. For example, on a Linux host with Docker-managed containerd:
+
+```dotenv
+FREIGHT_DOCKER_SOCKET=/var/run/docker.sock
+FREIGHT_CONTAINERD_SOCKET=/var/run/docker/containerd/containerd.sock
+```
+
+Use absolute paths on the Docker host. Check each with `test -S <path>`.
+Compose fails if a socket path is missing instead of creating a directory.
+Run `bash scripts/smoke-test.sh` and check `tests.txt` for positive cAdvisor
+memory samples from both stubs. A healthy scrape alone can contain only host
+metrics.
 
 On POSIX, setup enforces owner-only directories (0700) and private source
 files (0600). Non-root consumers need readable bind mounts under restrictive

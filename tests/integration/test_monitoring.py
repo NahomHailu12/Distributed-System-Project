@@ -17,13 +17,12 @@ GRAFANA = f"http://127.0.0.1:{os.getenv('FREIGHT_GRAFANA_PORT', '3000')}"
 PROJECT = os.getenv("FREIGHT_TEST_PROJECT", "")
 
 
-@pytest.mark.req("T03")
-@pytest.mark.parametrize("profile", ["obs", "full"])
-def test_profile(profile):
+def profile_services(profile, *options):
     config = subprocess.check_output(
         [
             "docker",
             "compose",
+            *options,
             "-f",
             ROOT / "infra/compose/docker-compose.yml",
             "--profile",
@@ -34,7 +33,13 @@ def test_profile(profile):
         ],
         text=True,
     )
-    services = json.loads(config)["services"]
+    return json.loads(config)["services"]
+
+
+@pytest.mark.req("T03")
+@pytest.mark.parametrize("profile", ["obs", "full"])
+def test_profile(profile):
+    services = profile_services(profile)
     assert {
         "stub",
         "traefik",
@@ -57,6 +62,27 @@ def test_profile(profile):
     assert not {"/", "/var/lib/docker", "/var/run"} & {m["source"] for m in mounts}
     assert "ALL" in services["cadvisor"]["cap_drop"]
     assert any("freight.lab-stub" in arg for arg in services["traefik"]["command"])
+
+
+@pytest.mark.req("T03")
+def test_cadvisor_socket_overrides(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FREIGHT_DOCKER_SOCKET=/run/custom/docker.sock\n"
+        "FREIGHT_CONTAINERD_SOCKET=/run/custom/containerd.sock\n"
+    )
+    monkeypatch.delenv("FREIGHT_DOCKER_SOCKET", raising=False)
+    monkeypatch.delenv("FREIGHT_CONTAINERD_SOCKET", raising=False)
+    services = profile_services("full", "--env-file", env_file)
+    mounts = {m["target"]: m for m in services["cadvisor"]["volumes"]}
+    for target, source in {
+        "/var/run/docker.sock": "/run/custom/docker.sock",
+        "/run/containerd/containerd.sock": "/run/custom/containerd.sock",
+    }.items():
+        mount = mounts[target]
+        assert mount["source"] == source
+        assert mount["type"] == "bind" and mount["read_only"]
+        assert mount["bind"]["create_host_path"] is False
 
 
 def query(base, expression, headers=None):
@@ -137,6 +163,8 @@ def test_monitoring():
         subprocess.run(["docker", "logs", "--tail", "12", f"{PROJECT}-cadvisor-1"], check=False)
     assert {s["metric"]["name"] for s in samples} == {f"{PROJECT}-stub-1", f"{PROJECT}-stub-2"}
     assert all(float(s["value"][1]) > 0 for s in samples)
+    for sample in samples:
+        print(f'cAdvisor {sample["metric"]["name"]} memory: {sample["value"][1]} bytes')
     password = (ROOT / "run/secrets/grafana.secret").read_text().strip()
     auth = base64.b64encode(f"admin:{password}".encode()).decode()
     base = GRAFANA + "/api/datasources/proxy/uid/freight-prometheus"
