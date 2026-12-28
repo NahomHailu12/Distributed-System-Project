@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from django.core.exceptions import ImproperlyConfigured
 
@@ -21,6 +22,28 @@ def database_port():
     ):
         raise ImproperlyConfigured("AUTH_DB_PORT must be a port from 1 to 65535")
     return int(value)
+
+
+def public_origin():
+    value = required("AUTH_PUBLIC_ORIGIN")
+    try:
+        origin = urlsplit(value)
+        if (
+            origin.scheme == "https"
+            and origin.hostname
+            and not origin.username
+            and "@" not in origin.netloc
+            and not origin.query
+            and not origin.fragment
+            and origin.path in ("", "/")
+            and not any(c.isspace() for c in value)
+            and (origin.port is None or origin.port > 0)
+            and value.rstrip("/") == f"https://{origin.netloc}"
+        ):
+            return value.rstrip("/")
+    except ValueError:
+        pass
+    raise ImproperlyConfigured("AUTH_PUBLIC_ORIGIN must be an HTTPS origin")
 
 
 def read_secret(path):

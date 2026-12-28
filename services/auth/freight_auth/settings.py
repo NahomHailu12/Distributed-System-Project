@@ -1,4 +1,4 @@
-from .config import database_port, required, secret
+from .config import database_port, public_origin, required, secret
 from .keys import verifier
 from .principals import user_from_claims
 
@@ -6,6 +6,7 @@ SECRET_KEY = secret("AUTH_DJANGO_SECRET_FILE")
 DEBUG = False
 ALLOWED_HOSTS = required("AUTH_ALLOWED_HOSTS").split(",")
 ROOT_URLCONF = "freight_auth.urls"
+AUTH_PUBLIC_ORIGIN = public_origin()
 INSTALLED_APPS = ["freight_platform.apps.FreightPlatformConfig", "freight_auth"]
 MIDDLEWARE = [
     "freight_platform.correlation.CorrelationMiddleware",

@@ -41,6 +41,16 @@ def active_issuer():
     return private, kid
 
 
+def public_key(record):
+    try:
+        public = serialization.load_pem_public_key(record.public_pem.encode())
+        if not isinstance(public, RSAPublicKey) or _kid(public) != record.kid:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise PlatformError("AUTH_KEYS_UNAVAILABLE", "Verification key unavailable", 503) from None
+    return public
+
+
 class ActivePublicKeys:
     """Resolve the current public key locally, without a network or a private key."""
 
@@ -52,15 +62,7 @@ class ActivePublicKeys:
             raise PlatformError("AUTH_KEYS_UNAVAILABLE", "Verification key unavailable", 503)
         if record.kid != kid:
             raise PlatformError("INVALID_TOKEN", "Invalid access token", 401)
-        try:
-            public = serialization.load_pem_public_key(record.public_pem.encode())
-            if not isinstance(public, RSAPublicKey) or _kid(public) != kid:
-                raise ValueError
-        except (TypeError, ValueError):
-            raise PlatformError(
-                "AUTH_KEYS_UNAVAILABLE", "Verification key unavailable", 503
-            ) from None
-        return public
+        return public_key(record)
 
 
 verifier = TokenVerifier(ActivePublicKeys(), audience="freight-api")
