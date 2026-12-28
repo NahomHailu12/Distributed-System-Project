@@ -144,7 +144,7 @@ def test_disabled_user_and_unsupported_grant(client, credentials):
     finally:
         user.is_active = True
         user.save()
-    assert error(post(client, TOKEN, {"grant_type": "client_credentials"}), 400) == (
+    assert error(post(client, TOKEN, {"grant_type": "unsupported"}), 400) == (
         "UNSUPPORTED_GRANT_TYPE"
     )
     error(

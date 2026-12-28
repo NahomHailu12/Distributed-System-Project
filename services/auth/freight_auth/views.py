@@ -1,3 +1,6 @@
+from types import SimpleNamespace
+from uuid import NAMESPACE_URL, uuid5
+
 from django.contrib.auth.hashers import check_password, make_password
 from django.utils import timezone
 from freight_platform.audit import audit_action, audited, set_audit_resource
@@ -9,9 +12,9 @@ from rest_framework.renderers import JSONRenderer
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from .models import RefreshToken, User
+from .models import RefreshToken, ServiceClient, User
 from .parsers import AuthJSONParser
-from .tokens import issue, rotate, token_hash
+from .tokens import SERVICE_SECONDS, access_token, issue, rotate, token_hash
 
 
 def field(request, name, limit):
@@ -50,7 +53,10 @@ class TokenResponse(AuthView):
 class Token(TokenResponse):
     @audited
     def post(self, request):
-        if field(request, "grant_type", 64) != "password":
+        grant = field(request, "grant_type", 64)
+        if grant == "client_credentials":
+            return self.client_credentials(request)
+        if grant != "password":
             raise PlatformError("UNSUPPORTED_GRANT_TYPE", "Unsupported grant type", 400)
         username = field(request, "username", 150)
         password = field(request, "password", 1024)
@@ -68,6 +74,23 @@ class Token(TokenResponse):
         request.user = user
         set_audit_resource(request, user.pk)
         return Response(issue(user))
+
+    def client_credentials(self, request):
+        client_id = field(request, "client_id", 128)
+        secret = field(request, "secret", 1024)
+        client = ServiceClient.objects.filter(pk=client_id).first()
+        digest = client.secret_hash if client else make_password(None)
+        if (
+            not check_password(secret, digest)
+            or not ServiceClient.objects.select_for_update()
+            .filter(pk=client_id, is_active=True, secret_hash=digest)
+            .exists()
+        ):
+            raise PlatformError("INVALID_CREDENTIALS", "Invalid credentials", 401)
+        actor = uuid5(NAMESPACE_URL, f"freight-auth:service:{client_id}")
+        request.user = SimpleNamespace(pk=actor, role="SERVICE", is_authenticated=True)
+        set_audit_resource(request, actor)
+        return Response(access_token(client_id, "SERVICE", "freight-internal", SERVICE_SECONDS))
 
 
 @audit_action("AUTH_REFRESH", "user")
