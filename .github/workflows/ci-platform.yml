@@ -1,0 +1,63 @@
+name: T02 Platform
+
+on:
+  pull_request:
+    paths:
+      - 'libs/platform/**'
+      - '.github/workflows/ci-platform.yml'
+  push:
+    branches: [main, T02-platform]
+    paths:
+      - 'libs/platform/**'
+      - '.github/workflows/ci-platform.yml'
+
+jobs:
+  static-and-unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install './libs/platform[full,test]' ruff
+      - run: ruff check libs/platform
+      - run: ruff format --check libs/platform
+      - run: python -m pytest -q -rs libs/platform/tests
+
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: test-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      rabbit:
+        image: rabbitmq:3.13
+        env:
+          RABBITMQ_DEFAULT_USER: freighttest
+          RABBITMQ_DEFAULT_PASS: test-only
+          RABBITMQ_DEFAULT_VHOST: freight-test-ci
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      FREIGHT_TEST_POSTGRES_DSN: postgresql://postgres:test-only@127.0.0.1:5432/postgres
+      FREIGHT_TEST_AMQP_URL: amqp://freighttest:test-only@127.0.0.1:5672/freight-test-ci
+      FREIGHT_REQUIRE_INTEGRATION: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install './libs/platform[full,test]'
+      - run: python -m coverage run --source=freight_platform -m pytest -q -rs libs/platform/tests
+      - run: python -m coverage report --show-missing --fail-under=80
