@@ -1,0 +1,242 @@
+openapi: 3.0.3
+info:
+  title: Freight Auth
+  version: 1.0.0
+  description: User and service token issuance, refresh, logout and public verification metadata.
+servers:
+  - url: https://localhost
+    description: Local TLS gateway
+security:
+  - bearerAuth: []
+paths:
+  /api/v1/auth/token:
+    post:
+      operationId: issueToken
+      summary: A1 issue a user or service token
+      description: >-
+        Password grants return a 900-second freight-api token and an opaque refresh token.
+        Client credentials return a 300-second freight-internal token only. The gateway
+        limits this operation to ten requests per minute per source IP. No idempotency replay.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/PasswordGrant'
+                - $ref: '#/components/schemas/ClientGrant'
+              discriminator:
+                propertyName: grant_type
+                mapping:
+                  password: '#/components/schemas/PasswordGrant'
+                  client_credentials: '#/components/schemas/ClientGrant'
+      responses:
+        '200':
+          description: Issued credentials
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+            Pragma: {$ref: '#/components/headers/NoCache'}
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/UserTokens'
+                  - $ref: '#/components/schemas/ServiceToken'
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '415': {$ref: '#/components/responses/Error'}
+        '429':
+          description: Source IP exceeded the gateway rate limit
+          content:
+            text/plain:
+              schema: {type: string}
+        '503': {$ref: '#/components/responses/Error'}
+  /api/v1/auth/refresh:
+    post:
+      operationId: rotateRefreshToken
+      summary: A2 replace an unexpired user refresh token
+      description: Single use, seven-day lifetime. Reuse returns 401. No idempotency replay.
+      security: []
+      requestBody: {$ref: '#/components/requestBodies/Refresh'}
+      responses:
+        '200':
+          description: New user token pair
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+            Pragma: {$ref: '#/components/headers/NoCache'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/UserTokens'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '415': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+  /api/v1/auth/logout:
+    post:
+      operationId: logout
+      summary: A3 revoke the caller's refresh session
+      description: >-
+        A matching actor, key and body replay the 204 response. A different owned
+        session with the same key returns 422. Access tokens expire independently.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: Independent printable request key scoped to the authenticated user
+          schema: {type: string, minLength: 8, maxLength: 64}
+      requestBody: {$ref: '#/components/requestBodies/Refresh'}
+      responses:
+        '204': {description: Session revoked}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '415': {$ref: '#/components/responses/Error'}
+        '422': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+  /api/v1/users/me:
+    get:
+      operationId: getMyProfile
+      summary: A5 read the verified active user's profile
+      responses:
+        '200':
+          description: Current profile
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, username, role]
+                additionalProperties: false
+                properties:
+                  id: {type: string, format: uuid}
+                  username: {type: string}
+                  role:
+                    type: string
+                    enum: [SHIPPER, TRUCK_OWNER, BROKER, CUSTOMS_AGENT, FINANCE_OFFICER, ADMIN]
+        '401': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+  /.well-known/jwks.json:
+    get:
+      operationId: getPublicKeys
+      summary: A4 publish active and retiring RSA verification keys
+      security: []
+      responses:
+        '200':
+          description: Public key set
+          headers:
+            Cache-Control:
+              schema: {type: string, enum: ['public, max-age=30']}
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [keys]
+                properties:
+                  keys:
+                    type: array
+                    items: {$ref: '#/components/schemas/PublicKey'}
+        '503': {$ref: '#/components/responses/Error'}
+  /.well-known/openid-configuration:
+    get:
+      operationId: getDiscovery
+      summary: A10 publish the Auth endpoints and signing algorithm
+      security: []
+      responses:
+        '200':
+          description: Minimal discovery metadata from the configured HTTPS origin
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [issuer, token_endpoint, refresh_endpoint, jwks_uri, grant_types_supported, id_token_signing_alg_values_supported]
+                properties:
+                  issuer: {type: string, enum: [freight-auth]}
+                  token_endpoint: {type: string, format: uri}
+                  refresh_endpoint: {type: string, format: uri}
+                  jwks_uri: {type: string, format: uri}
+                  grant_types_supported:
+                    type: array
+                    items: {type: string, enum: [password, client_credentials]}
+                  id_token_signing_alg_values_supported:
+                    type: array
+                    items: {type: string, enum: [RS256]}
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: RS256 user token with freight-api audience
+  headers:
+    NoStore:
+      schema: {type: string, enum: [no-store]}
+    NoCache:
+      schema: {type: string, enum: [no-cache]}
+  requestBodies:
+    Refresh:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [refreshToken]
+            properties:
+              refreshToken: {type: string, minLength: 1, maxLength: 128}
+  responses:
+    Error:
+      description: Structured Auth error with the request correlation identifier
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [timestamp, status, error, correlationId, message]
+            properties:
+              timestamp: {type: string, format: date-time}
+              status: {type: integer}
+              error: {type: string}
+              correlationId: {type: string}
+              message: {type: string}
+  schemas:
+    PasswordGrant:
+      type: object
+      required: [grant_type, username, password]
+      properties:
+        grant_type: {type: string, enum: [password]}
+        username: {type: string, minLength: 1, maxLength: 150}
+        password: {type: string, format: password, minLength: 1, maxLength: 1024}
+    ClientGrant:
+      type: object
+      required: [grant_type, client_id, secret]
+      properties:
+        grant_type: {type: string, enum: [client_credentials]}
+        client_id: {type: string, minLength: 1, maxLength: 128}
+        secret: {type: string, format: password, minLength: 1, maxLength: 1024}
+    UserTokens:
+      type: object
+      required: [accessToken, refreshToken, expiresIn]
+      additionalProperties: false
+      properties:
+        accessToken: {type: string, description: RS256 JWT for freight-api}
+        refreshToken: {type: string, description: Opaque single-use refresh credential}
+        expiresIn: {type: integer, enum: [900]}
+    ServiceToken:
+      type: object
+      required: [accessToken, expiresIn]
+      additionalProperties: false
+      properties:
+        accessToken: {type: string, description: RS256 JWT for freight-internal}
+        expiresIn: {type: integer, enum: [300]}
+    PublicKey:
+      type: object
+      additionalProperties: false
+      required: [kid, kty, alg, use, n, e]
+      properties:
+        kid: {type: string}
+        kty: {type: string, enum: [RSA]}
+        alg: {type: string, enum: [RS256]}
+        use: {type: string, enum: [sig]}
+        n: {type: string, description: Base64url modulus}
+        e: {type: string, description: Base64url public exponent}
