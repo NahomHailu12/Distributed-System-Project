@@ -58,6 +58,7 @@ def auth_db(tmp_path_factory):
         env.setenv("AUTH_SIGNING_KEY_FILE", str(directory / "issuer.pem"))
         env.setenv("AUTH_ALLOWED_HOSTS", "testserver")
         env.setenv("AUTH_INSTANCE", "test")
+        env.setenv("FREIGHT_ENV", "test")
         env.setenv("AUTH_PUBLIC_ORIGIN", "https://auth.example.test")
         from freight_auth import settings as config
 

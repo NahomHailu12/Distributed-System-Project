@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 from django.contrib.auth.hashers import make_password
@@ -28,6 +29,8 @@ class Command(BaseCommand):
 
     @transaction.atomic
     def handle(self, *args, **options):
+        if os.getenv("FREIGHT_ENV") not in {"lab", "test"}:
+            raise CommandError("Synthetic seeding requires FREIGHT_ENV=lab or test")
         directory = options["secrets_dir"]
         rotate = options["rotate_credentials"]
 
