@@ -159,24 +159,29 @@ def check_limit():
     code = """import http.client, json, socket, ssl, sys, time
 cert, body, count = json.load(sys.stdin)
 ctx = ssl.create_default_context(cadata=cert)
-conn = http.client.HTTPSConnection('localhost', context=ctx, timeout=5)
-conn.sock = ctx.wrap_socket(socket.create_connection(('traefik',443), timeout=5),
-                            server_hostname='localhost')
 start = time.monotonic()
 statuses = []
 for i in range(count):
+    conn = http.client.HTTPSConnection('localhost', context=ctx, timeout=5)
+    conn.sock = ctx.wrap_socket(socket.create_connection(('traefik',443), timeout=5),
+                                server_hostname='localhost')
     conn.request('POST', '/api/v1/auth/token', json.dumps(body),
                  {'Content-Type':'application/json', 'X-Forwarded-For':f'192.0.2.{i+1}'})
     response = conn.getresponse()
     statuses.append(response.status)
     response.read()
+    conn.close()
 print(json.dumps([statuses, time.monotonic() - start]))"""
 
     def probe(index, body, count):
         data = json.dumps([CERT.read_text(), body, count]).encode()
-        result = compose(
-            "exec", "-T", "--index", index, "auth-service", "python", "-c", code, stdin=data
-        )
+        try:
+            result = compose(
+                "exec", "-T", "--index", index, "auth-service", "python", "-c", code, stdin=data
+            )
+        except subprocess.CalledProcessError as error:
+            reason = error.stderr.decode().splitlines()[-1].split(":")[0]
+            raise RuntimeError(f"IP probe failed on replica {index}: {reason}") from None
         return json.loads(result)
 
     statuses, elapsed = probe("1", {}, 12)
