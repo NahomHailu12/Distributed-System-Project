@@ -82,7 +82,8 @@ def test_cadvisor_socket_overrides(tmp_path, monkeypatch):
         mount = mounts[target]
         assert mount["source"] == source
         assert mount["type"] == "bind" and mount["read_only"]
-        assert mount["bind"]["create_host_path"] is False
+        # Some Compose versions omit false options from the rendered JSON.
+        assert mount.get("bind", {}).get("create_host_path", False) is False
 
 
 def query(base, expression, headers=None):
