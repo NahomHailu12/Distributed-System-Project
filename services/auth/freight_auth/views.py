@@ -1,13 +1,16 @@
-from django.contrib.auth.hashers import check_password
+from django.contrib.auth.hashers import check_password, make_password
 from django.utils import timezone
 from freight_platform.audit import audit_action, audited, set_audit_resource
+from freight_platform.authentication import BearerAuthentication
 from freight_platform.errors import PlatformError
 from freight_platform.idempotency import idempotent
-from rest_framework.permissions import AllowAny
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.renderers import JSONRenderer
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .models import RefreshToken, User
+from .parsers import AuthJSONParser
 from .tokens import issue, rotate, token_hash
 
 
@@ -25,7 +28,14 @@ def refresh_token(request):
     return value
 
 
-class TokenResponse(APIView):
+class AuthView(APIView):
+    authentication_classes = [BearerAuthentication]
+    permission_classes = [IsAuthenticated]
+    parser_classes = [AuthJSONParser]
+    renderer_classes = [JSONRenderer]
+
+
+class TokenResponse(AuthView):
     authentication_classes = []
     permission_classes = [AllowAny]
 
@@ -45,7 +55,9 @@ class Token(TokenResponse):
         username = field(request, "username", 150)
         password = field(request, "password", 1024)
         user = User.objects.filter(username=username).first()
-        if not check_password(password, user.password_hash if user else None) or not user.is_active:
+        # Django performs a dummy hash for an unusable password, including unknown users.
+        digest = user.password_hash if user else make_password(None)
+        if not check_password(password, digest) or not user.is_active:
             raise PlatformError("INVALID_CREDENTIALS", "Invalid credentials", 401)
         if (
             not User.objects.select_for_update()
@@ -89,7 +101,7 @@ def authorize_logout(request):
 
 
 @audit_action("AUTH_LOGOUT", "session")
-class Logout(APIView):
+class Logout(AuthView):
     @idempotent(authorize=authorize_logout)
     @audited
     def post(self, request):
@@ -99,7 +111,7 @@ class Logout(APIView):
         return Response(status=204)
 
 
-class Profile(APIView):
+class Profile(AuthView):
     def get(self, request):
         user = request.user
         return Response({"id": str(user.pk), "username": user.username, "role": user.role})

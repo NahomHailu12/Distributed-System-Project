@@ -28,10 +28,6 @@ PASSWORD_HASHERS = ["django.contrib.auth.hashers.Argon2PasswordHasher"]
 FREIGHT_TOKEN_VERIFIER = verifier
 FREIGHT_TOKEN_PRINCIPAL_FACTORY = user_from_claims
 REST_FRAMEWORK = {
-    "DEFAULT_AUTHENTICATION_CLASSES": ["freight_platform.authentication.BearerAuthentication"],
-    "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.IsAuthenticated"],
-    "DEFAULT_PARSER_CLASSES": ["freight_auth.parsers.AuthJSONParser"],
-    "DEFAULT_RENDERER_CLASSES": ["rest_framework.renderers.JSONRenderer"],
     "UNAUTHENTICATED_USER": None,
     "EXCEPTION_HANDLER": "freight_platform.errors.drf_exception_handler",
 }
