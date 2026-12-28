@@ -7,7 +7,6 @@ from freight_platform.errors import PlatformError
 from freight_platform.jwt import TokenVerifier
 
 from .config import secret
-from .models import SigningKey
 
 
 def _kid(public_key):
@@ -34,6 +33,8 @@ def issuer_key():
 
 
 def active_issuer():
+    from .models import SigningKey
+
     private, kid, pem = issuer_key()
     if not SigningKey.objects.filter(kid=kid, public_pem=pem, status="ACTIVE").exists():
         raise PlatformError("AUTH_KEYS_UNAVAILABLE", "Signing key unavailable", 503)
@@ -44,6 +45,8 @@ class ActivePublicKeys:
     """Resolve the current public key locally, without a network or a private key."""
 
     def key(self, kid):
+        from .models import SigningKey
+
         record = SigningKey.objects.filter(status="ACTIVE").first()
         if not record:
             raise PlatformError("AUTH_KEYS_UNAVAILABLE", "Verification key unavailable", 503)

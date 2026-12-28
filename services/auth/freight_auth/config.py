@@ -11,6 +11,18 @@ def required(name):
     return value
 
 
+def database_port():
+    value = required("AUTH_DB_PORT")
+    if (
+        not value.isascii()
+        or not value.isdecimal()
+        or len(value) > 5
+        or not 1 <= int(value) <= 65535
+    ):
+        raise ImproperlyConfigured("AUTH_DB_PORT must be a port from 1 to 65535")
+    return int(value)
+
+
 def read_secret(path):
     path = Path(path)
     try:
