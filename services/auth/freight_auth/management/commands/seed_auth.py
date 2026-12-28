@@ -4,7 +4,6 @@ from django.contrib.auth.hashers import make_password
 from django.core.exceptions import ImproperlyConfigured
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
-from django.db.models.functions import Lower
 
 from ...config import read_secret
 from ...models import ServiceClient, User
@@ -39,19 +38,14 @@ class Command(BaseCommand):
                 raise CommandError(f"Missing or unsafe credential file for {name}") from None
 
         for name, role in USERS.items():
-            user = (
-                User.objects.select_for_update()
-                .alias(lower_name=Lower("username"))
-                .filter(lower_name=name)
-                .first()
-            )
+            user = User.objects.select_for_update().filter(username=name).first()
             if user is None:
                 User.objects.create(username=name, role=role, password_hash=credential(name))
             elif user.role != role:
                 raise CommandError(f"Conflicting role for seed user {name}")
             elif rotate:
                 user.password_hash = credential(name)
-                user.save(update_fields=["password_hash"])
+                user.save(update_fields=["password_hash", "updated_at"])
         for name in CLIENTS:
             client = ServiceClient.objects.select_for_update().filter(client_id=name).first()
             if client is None:
