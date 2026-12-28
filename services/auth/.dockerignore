@@ -1,0 +1,6 @@
+*
+!Dockerfile
+!requirements.txt
+!manage.py
+!freight_auth/
+!freight_auth/**/*.py

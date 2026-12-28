@@ -1,0 +1,20 @@
+# Opt-in schema job. The existing auth-migrate job owns the monitoring role.
+services:
+  auth-schema:
+    profiles: [core, obs, full]
+    build:
+      context: ../../services/auth
+      additional_contexts:
+        platform: ../../libs/platform
+    env_file: [../config/base.env]
+    environment:
+      AUTH_DB_USER: postgres
+      AUTH_DB_PASSWORD_FILE: /run/secrets/auth_password
+    secrets: [auth_password, auth_django]
+    depends_on:
+      auth-migrate: {condition: service_completed_successfully}
+    restart: "no"
+
+secrets:
+  auth_django:
+    file: ../../run/secrets/auth_django.secret
