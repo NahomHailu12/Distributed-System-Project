@@ -1,0 +1,39 @@
+{
+  "vhosts": [
+    {"name": "/"}
+  ],
+  "exchanges": [
+    {"name": "matching.events", "vhost": "/", "type": "topic", "durable": true, "auto_delete": false, "internal": false, "arguments": {}},
+    {"name": "shipment.events", "vhost": "/", "type": "topic", "durable": true, "auto_delete": false, "internal": false, "arguments": {}},
+    {"name": "escrow.events", "vhost": "/", "type": "topic", "durable": true, "auto_delete": false, "internal": false, "arguments": {}},
+    {"name": "dlx.events", "vhost": "/", "type": "topic", "durable": true, "auto_delete": false, "internal": false, "arguments": {}}
+  ],
+  "queues": [
+    {"name": "matching.q.in", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {"x-queue-type": "quorum", "x-dead-letter-exchange": "dlx.events", "x-dead-letter-routing-key": "matching.q.in"}},
+    {"name": "matching.q.in.retry", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {"x-queue-type": "quorum", "x-message-ttl": 2000, "x-dead-letter-exchange": "", "x-dead-letter-routing-key": "matching.q.in"}},
+    {"name": "matching.q.in.dlq", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {"x-queue-type": "quorum"}},
+    {"name": "shipment-event.q.in", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {"x-queue-type": "quorum", "x-dead-letter-exchange": "dlx.events", "x-dead-letter-routing-key": "shipment-event.q.in"}},
+    {"name": "shipment-event.q.in.retry", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {"x-queue-type": "quorum", "x-message-ttl": 2000, "x-dead-letter-exchange": "", "x-dead-letter-routing-key": "shipment-event.q.in"}},
+    {"name": "shipment-event.q.in.dlq", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {"x-queue-type": "quorum"}},
+    {"name": "shipment-event.q.projector", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {"x-queue-type": "quorum", "x-dead-letter-exchange": "dlx.events", "x-dead-letter-routing-key": "shipment-event.q.projector"}},
+    {"name": "shipment-event.q.projector.retry", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {"x-queue-type": "quorum", "x-message-ttl": 2000, "x-dead-letter-exchange": "", "x-dead-letter-routing-key": "shipment-event.q.projector"}},
+    {"name": "shipment-event.q.projector.dlq", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {"x-queue-type": "quorum"}},
+    {"name": "escrow.q.in", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {"x-queue-type": "quorum", "x-dead-letter-exchange": "dlx.events", "x-dead-letter-routing-key": "escrow.q.in"}},
+    {"name": "escrow.q.in.retry", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {"x-queue-type": "quorum", "x-message-ttl": 2000, "x-dead-letter-exchange": "", "x-dead-letter-routing-key": "escrow.q.in"}},
+    {"name": "escrow.q.in.dlq", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {"x-queue-type": "quorum"}}
+  ],
+  "bindings": [
+    {"source": "escrow.events", "vhost": "/", "destination": "matching.q.in", "destination_type": "queue", "routing_key": "escrow.refunded", "arguments": {}},
+    {"source": "matching.events", "vhost": "/", "destination": "shipment-event.q.in", "destination_type": "queue", "routing_key": "load.matched", "arguments": {}},
+    {"source": "escrow.events", "vhost": "/", "destination": "shipment-event.q.in", "destination_type": "queue", "routing_key": "escrow.released", "arguments": {}},
+    {"source": "escrow.events", "vhost": "/", "destination": "shipment-event.q.in", "destination_type": "queue", "routing_key": "escrow.refunded", "arguments": {}},
+    {"source": "shipment.events", "vhost": "/", "destination": "shipment-event.q.projector", "destination_type": "queue", "routing_key": "shipment.milestone.recorded", "arguments": {}},
+    {"source": "matching.events", "vhost": "/", "destination": "escrow.q.in", "destination_type": "queue", "routing_key": "load.matched", "arguments": {}},
+    {"source": "matching.events", "vhost": "/", "destination": "escrow.q.in", "destination_type": "queue", "routing_key": "load.cancelled", "arguments": {}},
+    {"source": "shipment.events", "vhost": "/", "destination": "escrow.q.in", "destination_type": "queue", "routing_key": "delivery.*", "arguments": {}},
+    {"source": "dlx.events", "vhost": "/", "destination": "matching.q.in.dlq", "destination_type": "queue", "routing_key": "matching.q.in", "arguments": {}},
+    {"source": "dlx.events", "vhost": "/", "destination": "shipment-event.q.in.dlq", "destination_type": "queue", "routing_key": "shipment-event.q.in", "arguments": {}},
+    {"source": "dlx.events", "vhost": "/", "destination": "shipment-event.q.projector.dlq", "destination_type": "queue", "routing_key": "shipment-event.q.projector", "arguments": {}},
+    {"source": "dlx.events", "vhost": "/", "destination": "escrow.q.in.dlq", "destination_type": "queue", "routing_key": "escrow.q.in", "arguments": {}}
+  ]
+}

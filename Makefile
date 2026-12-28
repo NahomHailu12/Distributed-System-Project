@@ -3,9 +3,12 @@ COMPOSE_DIR := infra/compose
 COMPOSE_FILE := $(COMPOSE_DIR)/docker-compose.yml
 PYTHON := $(shell command -v python3 2>/dev/null || echo python)
 
-.PHONY: up down test lint
+.PHONY: up down test lint prepare-core
 
-up:
+prepare-core:
+	$(PYTHON) scripts/prepare_core.py
+
+up: prepare-core
 	@if [ -f "$(COMPOSE_FILE)" ]; then \
 		docker compose -f "$(COMPOSE_FILE)" --profile "$(PROFILE)" up -d --wait; \
 	else \
@@ -14,7 +17,7 @@ up:
 
 down:
 	@if [ -f "$(COMPOSE_FILE)" ]; then \
-		docker compose -f "$(COMPOSE_FILE)" --profile "$(PROFILE)" down --remove-orphans; \
+		docker compose -f "$(COMPOSE_FILE)" --profile "*" down --remove-orphans; \
 	else \
 		echo "Compose baseline not yet added (T03)."; \
 	fi

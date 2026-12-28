@@ -1,0 +1,19 @@
+groups:
+  - name: freight-lab
+    rules:
+      - alert: MissingFreightTarget
+        expr: |
+          absent(up{job="consul",service="stub"} == 1)
+          or count(up{job="consul",service="stub"} == 1) < 2
+          or absent(up{job="consul",service="matching-exporter"} == 1)
+          or absent(up{job="consul",service="events-exporter"} == 1)
+          or absent(up{job="consul",service="auth-exporter"} == 1)
+          or absent(up{job="consul",service="ledger-exporter"} == 1)
+          or absent(up{job="consul",service="redis-exporter"} == 1)
+          or absent(up{job="consul",service="rabbitmq"} == 1)
+          or absent(up{job="consul",service="cadvisor"} == 1)
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A freight target is unavailable or missing from Consul"
