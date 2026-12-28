@@ -1,0 +1,66 @@
+# Opt in by adding this overlay after docker-compose.yml and auth-migrate.yml.
+services:
+  auth-schema:
+    image: ${COMPOSE_PROJECT_NAME:-freight}-auth:0.2.0
+    command: [python, manage.py, bootstrap_auth]
+    environment:
+      AUTH_RUNTIME_PASSWORD_FILE: /run/secrets/auth_db_password
+    secrets: [auth_db_password]
+
+  auth-service:
+    profiles: [core, obs, full]
+    scale: 2
+    image: ${COMPOSE_PROJECT_NAME:-freight}-auth:0.2.0
+    command: [python, -m, freight_auth.server]
+    user: "${AUTH_UID:-1000}:${AUTH_GID:-1000}"
+    env_file: [../config/base.env]
+    environment:
+      AUTH_PUBLIC_ORIGIN: ${AUTH_PUBLIC_ORIGIN:-https://localhost}
+    secrets: [auth_db_password, auth_django, auth_issuer.pem]
+    depends_on:
+      auth-schema: {condition: service_completed_successfully}
+      consul: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://localhost:8000/ready', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 25
+    stop_grace_period: 40s
+
+  auth-seed:
+    profiles: [seed]
+    image: ${COMPOSE_PROJECT_NAME:-freight}-auth:0.2.0
+    command: [python, manage.py, seed_auth, --secrets-dir, /run/auth-seed]
+    env_file: [../config/base.env]
+    environment:
+      FREIGHT_ENV: ${FREIGHT_ENV:-development}
+      AUTH_DB_USER: postgres
+      AUTH_DB_PASSWORD_FILE: /run/secrets/auth_password
+    secrets: [auth_password, auth_django]
+    volumes:
+      - type: bind
+        source: ../../run/auth-seed
+        target: /run/auth-seed
+        read_only: true
+        bind: {create_host_path: false}
+    depends_on:
+      auth-schema: {condition: service_completed_successfully}
+
+  traefik:
+    command: !override
+      - --entrypoints.web.address=:80
+      - --entrypoints.websecure.address=:443
+      - --entrypoints.websecure.http.tls=true
+      - --providers.consulcatalog.endpoint.address=consul:8500
+      - --providers.consulcatalog.exposedbydefault=false
+      - --providers.consulcatalog.constraints=Tag(`freight.auth`)
+      - --providers.consulcatalog.refreshinterval=1s
+      - --providers.consulcatalog.strictchecks=passing
+      - --providers.file.directory=/etc/traefik/dynamic
+      - --ping=true
+
+secrets:
+  auth_db_password:
+    file: ../../run/secrets/auth_db.secret
+  auth_issuer.pem:
+    file: ../../run/secrets/auth_issuer.pem
