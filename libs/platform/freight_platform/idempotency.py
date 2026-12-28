@@ -10,6 +10,7 @@ from django.db import connections, transaction
 from django.http import Http404
 
 from freight_platform.audit import actor_identity
+from freight_platform.correlation import get_correlation_id
 from freight_platform.errors import PlatformError
 
 
@@ -100,6 +101,10 @@ def execute_idempotent(request, operation: Callable, *, using: str = "default", 
                 # Django's PostgreSQL backend may return JSONB as text.
                 if isinstance(body, str):
                     body = json.loads(body)
+                if status >= 400 and isinstance(body, dict) and "correlationId" in body:
+                    correlation_id = get_correlation_id()
+                    if correlation_id is not None:
+                        body = {**body, "correlationId": correlation_id}
                 return Response(body, status=status)
             else:
                 raise RuntimeError("Idempotency record changed concurrently")

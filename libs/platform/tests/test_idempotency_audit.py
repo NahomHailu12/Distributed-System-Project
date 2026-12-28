@@ -28,6 +28,68 @@ def test_canonical_body_hash():
         request_body_digest({"a": float("nan")})
 
 
+def test_replayed_error_uses_current_correlation_id(django_app_for_review, monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock
+
+    from django.test import RequestFactory
+    from freight_platform import idempotency
+    from freight_platform.correlation import CorrelationMiddleware
+    from freight_platform.errors import PlatformError
+    from rest_framework.response import Response
+
+    stored = {}
+    calls = []
+    cursor = MagicMock()
+    cursor.__enter__.return_value = cursor
+
+    def fetch():
+        if not calls:
+            return "example-key"
+        if not stored.get("read"):
+            stored["read"] = True
+            return None
+        return (idempotency.request_body_digest({}), "POST", "/loads", 409, stored["body"])
+
+    cursor.fetchone.side_effect = fetch
+    connection = MagicMock()
+    connection.cursor.return_value = cursor
+    monkeypatch.setattr(idempotency, "connections", {"default": connection})
+    monkeypatch.setattr(idempotency.transaction, "atomic", lambda **kwargs: nullcontext())
+    monkeypatch.setattr(idempotency.transaction, "set_rollback", lambda *args, **kwargs: None)
+
+    def operation():
+        calls.append(True)
+        body = PlatformError("CONFLICT", "Already changed", 409).as_dict()
+        stored["body"] = body
+        return Response(body, status=409)
+
+    def handle(request):
+        request.user = SimpleNamespace(pk=ACTOR, role="SHIPPER", is_authenticated=True)
+        request.data = {}
+        return idempotency.execute_idempotent(request, operation, authorize=lambda _: True)
+
+    middleware = CorrelationMiddleware(handle)
+    factory = RequestFactory()
+    responses = [
+        middleware(
+            factory.post(
+                "/loads",
+                content_type="application/json",
+                HTTP_IDEMPOTENCY_KEY="example-key",
+                HTTP_X_CORRELATION_ID=correlation,
+            )
+        )
+        for correlation in ("original", "retry")
+    ]
+    first, replay = responses
+    assert first.status_code == replay.status_code == 409
+    assert first["X-Correlation-Id"] == first.data["correlationId"] == "original"
+    assert replay["X-Correlation-Id"] == replay.data["correlationId"] == "retry"
+    assert replay.data == {**first.data, "correlationId": "retry"}
+    assert calls == [True]
+
+
 def test_replay_requires_current_object_access(clean_pg):
     from freight_platform.idempotency import execute_idempotent
 
