@@ -3,9 +3,8 @@ services:
   auth-schema:
     profiles: [core, obs, full]
     build:
-      context: ../../services/auth
-      additional_contexts:
-        platform: ../../libs/platform
+      context: ../..
+      dockerfile: services/auth/Dockerfile
     env_file: [../config/base.env]
     environment:
       AUTH_DB_USER: postgres
