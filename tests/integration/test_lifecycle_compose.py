@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -146,6 +147,137 @@ def test_consul_outage_recovery():
             pass
         time.sleep(1)
     pytest.fail("Consul did not recover all 3 public and 3 internal registrations within 45s")
+
+
+@LIVE
+@pytest.mark.req("T26-2")
+def test_cold_start_without_consul_registers_on_recovery():
+    """Check 2b: Fresh stub serves /ready=200 without Consul and registers on recovery."""
+    config = json.loads(_compose("config", "--format", "json").stdout)
+    assert "consul" not in config["services"]["stub"].get("depends_on", {})
+
+    suffix = uuid.uuid4().hex[:8]
+    instance = f"cold-consul-{suffix}"
+    container_name = f"{PROJECT or 'freight-t03'}-{instance}"
+    expected_pub_id = f"stub-{instance}"
+    expected_int_id = f"stub-internal-{instance}"
+    consul_ids_snippet = """
+import json
+from urllib.request import urlopen
+def ids(name):
+    url = f"http://consul:8500/v1/health/service/{name}?passing=true"
+    return [item["Service"]["ID"] for item in json.load(urlopen(url, timeout=3))]
+print(json.dumps({"public": ids("stub"), "internal": ids("stub-internal")}))
+"""
+    existing_stubs = _stub_containers()
+    assert len(existing_stubs) == 3
+
+    created_container = False
+    consul_stopped = False
+    try:
+        _compose("stop", "consul")
+        consul_stopped = True
+
+        run_result = _compose(
+            "run",
+            "-d",
+            "--no-deps",
+            "--name",
+            container_name,
+            "-e",
+            f"FREIGHT_INSTANCE={instance}",
+            "stub",
+            timeout=60,
+        )
+        created_container = True
+        fresh_id = run_result.stdout.strip() or container_name
+
+        ready_deadline = time.monotonic() + 30
+        ready_ok = False
+        while time.monotonic() < ready_deadline:
+            try:
+                if _http_status_in_container(fresh_id, "http://127.0.0.1:8000/ready", 3) == 200:
+                    ready_ok = True
+                    break
+            except subprocess.CalledProcessError:
+                pass
+            time.sleep(0.5)
+        assert ready_ok, f"Fresh stub {instance} did not return HTTP 200 on /ready without Consul"
+
+        ready_body = _docker_exec_json(fresh_id, _READY_SNIPPET)
+        assert ready_body["status"] == "ready"
+        assert ready_body["instance"] == instance
+
+        _compose("start", "consul")
+        consul_stopped = False
+
+        reg_deadline = time.monotonic() + 45
+        registered = False
+        while time.monotonic() < reg_deadline:
+            try:
+                check = _compose(
+                    "exec",
+                    "-T",
+                    "stub",
+                    "python",
+                    "-c",
+                    consul_ids_snippet,
+                    check=False,
+                )
+                if check.returncode == 0:
+                    ids = json.loads(check.stdout)
+                    if expected_pub_id in ids["public"] and expected_int_id in ids["internal"]:
+                        registered = True
+                        break
+            except Exception:
+                pass
+            time.sleep(0.5)
+        assert registered, (
+            f"Fresh stub {instance} did not register both {expected_pub_id} and "
+            f"{expected_int_id} after Consul recovery within 45s"
+        )
+    finally:
+        if created_container:
+            subprocess.run(
+                ["docker", "stop", "-t", "15", container_name],
+                check=False,
+                capture_output=True,
+                timeout=30,
+            )
+            subprocess.run(
+                ["docker", "rm", "-f", container_name],
+                check=False,
+                capture_output=True,
+                timeout=30,
+            )
+        if consul_stopped:
+            _compose("start", "consul", check=False)
+
+    health_deadline = time.monotonic() + 45
+    while time.monotonic() < health_deadline:
+        statuses = [
+            subprocess.check_output(
+                ["docker", "inspect", "--format", "{{.State.Health.Status}}", cid],
+                text=True,
+                timeout=10,
+            ).strip()
+            for cid in existing_stubs
+        ]
+        consul_check = _compose(
+            "exec",
+            "-T",
+            "stub",
+            "python",
+            "-c",
+            _CONSUL_COUNTS_SNIPPET,
+            check=False,
+        )
+        if all(status == "healthy" for status in statuses) and consul_check.returncode == 0:
+            counts = json.loads(consul_check.stdout)
+            if counts["public"] == 3 and counts["internal"] == 3:
+                return
+        time.sleep(0.5)
+    pytest.fail("Existing 3 stub replicas did not remain healthy and registered within 45s")
 
 
 @LIVE

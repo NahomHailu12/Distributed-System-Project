@@ -133,8 +133,6 @@ services:
       POSTGRES_PASSWORD_FILE: /run/secrets/matching_password
     secrets: [matching_password]
     depends_on:
-      consul:
-        condition: service_healthy
       matching-migrate:
         condition: service_completed_successfully
       events-migrate:
