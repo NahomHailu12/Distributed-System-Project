@@ -1,8 +1,12 @@
 """Public/internal listener separation and JWT audience enforcement (LLD 4.2, 8.6)."""
 
+import asyncio
+import logging
 import posixpath
+import threading
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
+from functools import cache
 from typing import Any, Protocol
 
 from freight_platform.config import PlatformSettings
@@ -24,6 +28,8 @@ __all__ = [
     "extract_bearer_token",
     "make_listener_middleware",
 ]
+
+logger = logging.getLogger(__name__)
 
 PUBLIC_LISTENER = "public"
 INTERNAL_LISTENER = "internal"
@@ -174,17 +180,166 @@ class ListenerGuard:
 
         token = extract_bearer_token(authorization_header)
         claims = self.verifier.verify(token)
+        roles = claims.get("roles")
+        subject = claims.get("sub")
 
-        if self.spec.name == INTERNAL_LISTENER and self.allowed_callers is not None:
-            roles = claims.get("roles")
-            subject = claims.get("sub")
-            if roles != ["SERVICE"] or subject not in self.allowed_callers:
+        if self.spec.name == INTERNAL_LISTENER:
+            if roles != ["SERVICE"]:
                 raise PlatformError(
                     "FORBIDDEN",
                     "Caller is not authorized for this internal operation",
                     403,
                 )
+            if self.allowed_callers is not None and subject not in self.allowed_callers:
+                raise PlatformError(
+                    "FORBIDDEN",
+                    "Caller is not authorized for this internal operation",
+                    403,
+                )
+        elif roles == ["SERVICE"]:
+            raise PlatformError(
+                "FORBIDDEN",
+                "Service tokens are not authorized on the public listener",
+                403,
+            )
         return claims
+
+
+class _DrainedAsyncResponseMixin:
+    async def __aiter__(self):
+        iterator = self._iterator
+        try:
+            async for chunk in iterator:
+                yield self.make_bytes(chunk)
+        finally:
+            await self.aclose()
+
+    async def aclose(self):
+        try:
+            try:
+                await self._platform_drain_close_wrapper()
+            finally:
+                close_next = getattr(super(), "aclose", None)
+                if close_next is not None:
+                    await close_next()
+                else:
+                    await self._platform_drain_close_original()
+        finally:
+            self._platform_drain_release()
+
+
+@cache
+def _drained_async_response_type(response_type: type) -> type:
+    return type(f"Drained{response_type.__name__}", (_DrainedAsyncResponseMixin, response_type), {})
+
+
+def _retain_gate_for_stream(response: Any, release: Callable[[], None]) -> None:
+    """Keep a drain-gate slot held until a streaming response finishes or closes."""
+    closers = getattr(response, "_resource_closers", None)
+
+    if getattr(response, "is_async", False):
+        original_iterator = response._iterator
+        original_content = response.streaming_content
+        wrapper_closed = False
+        original_closed = False
+
+        async def close_wrapper_async() -> None:
+            nonlocal wrapper_closed
+            if wrapper_closed:
+                return
+            wrapper_closed = True
+            wrapper_iter = response._iterator
+            aclose = getattr(wrapper_iter, "aclose", None)
+            if aclose is not None:
+                await aclose()
+
+        async def close_original_async() -> None:
+            nonlocal original_closed
+            if original_closed:
+                return
+            original_closed = True
+            aclose = getattr(original_iterator, "aclose", None)
+            if aclose is not None:
+                await aclose()
+
+        async def async_stream():
+            iterator = aiter(original_content)
+            try:
+                async for chunk in iterator:
+                    yield chunk
+            finally:
+                try:
+                    try:
+                        aclose = getattr(iterator, "aclose", None)
+                        if aclose is not None:
+                            await aclose()
+                    finally:
+                        await close_original_async()
+                finally:
+                    release()
+
+        def close_stream_sync() -> None:
+            if wrapper_closed and original_closed:
+                release()
+                return
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                try:
+                    asyncio.run(response.aclose())
+                finally:
+                    release()
+            else:
+                # Never block a running event loop or release the drain gate before
+                # async cleanup completes.
+                try:
+                    task = loop.create_task(response.aclose())
+                except RuntimeError as exc:
+                    logger.warning("Could not schedule async streaming cleanup: %s", exc)
+                    release()
+                else:
+
+                    def _on_cleanup_done(done_task: asyncio.Task[Any]) -> None:
+                        try:
+                            exc = done_task.exception()
+                        except asyncio.CancelledError:
+                            exc = None
+                        if exc is not None:
+                            logger.warning("Async streaming cleanup failed: %s", exc)
+                        release()
+
+                    task.add_done_callback(_on_cleanup_done)
+                    response._platform_drain_close_task = task
+
+        if isinstance(closers, list):
+            closers.append(close_stream_sync)
+
+        response.streaming_content = async_stream()
+        response._platform_drain_close_wrapper = close_wrapper_async
+        response._platform_drain_close_original = close_original_async
+        response._platform_drain_release = release
+        response.__class__ = _drained_async_response_type(type(response))
+    else:
+        if isinstance(closers, list):
+            closers.append(release)
+        original_content = response.streaming_content
+
+        def sync_stream():
+            iterator = iter(original_content)
+            try:
+                # Keep explicit loop: yield from closes iterator before finally,
+                # which would double-close it on generator close().
+                for chunk in iterator:  # noqa: UP028
+                    yield chunk
+            finally:
+                try:
+                    close = getattr(iterator, "close", None)
+                    if close is not None:
+                        close()
+                finally:
+                    release()
+
+        response.streaming_content = sync_stream()
 
 
 def make_listener_middleware(
@@ -195,9 +350,9 @@ def make_listener_middleware(
     """Build a Django middleware enforcing ``guard`` and optional request draining.
 
     When ``drain_gate`` is supplied, non-probe requests are admitted via
-    ``try_enter()`` and always released via ``exit()`` in a ``finally`` block.
-    Requests arriving after shutdown begins receive HTTP 503 without being
-    counted as in-flight. Probe routes (``/health``, ``/ready``) stay reachable
+    ``try_enter()`` and released exactly once via ``exit()``. Streaming
+    responses keep their in-flight slot until the stream completes, errors, or
+    is closed/cancelled. Probe routes (``/health``, ``/ready``) stay reachable
     so orchestrators and Consul observe liveness and readiness HTTP 503.
     """
 
@@ -221,10 +376,30 @@ def make_listener_middleware(
                     "Service is shutting down",
                     503,
                 ).to_json_response()
-            try:
-                return get_response(request)
-            finally:
+
+            released = False
+            release_lock = threading.Lock()
+
+            def release() -> None:
+                nonlocal released
+                with release_lock:
+                    if released:
+                        return
+                    released = True
                 drain_gate.exit()
+
+            try:
+                response = get_response(request)
+            except BaseException:
+                release()
+                raise
+
+            if getattr(response, "streaming", False):
+                _retain_gate_for_stream(response, release)
+                return response
+
+            release()
+            return response
 
         return middleware
 
