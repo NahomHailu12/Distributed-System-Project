@@ -58,7 +58,7 @@ def test_core_profile():
         )
     assert services["stub"]["environment"]["FREIGHT_ENV"] == "lab"
     assert "prometheus" not in services
-    assert services["stub"]["scale"] == 2
+    assert services["stub"]["scale"] == 3
     assert {s for s in services if services[s].get("ports")} == {"traefik"}
     assert {p["target"] for p in services["traefik"]["ports"]} == {80, 443}
     assert all(p["host_ip"] == "127.0.0.1" for p in services["traefik"]["ports"])
@@ -112,21 +112,29 @@ def in_network(code, stdin=None):
 def test_consul_and_gateway():
     registrations = in_network("""
 import json
+from urllib.error import HTTPError
 from urllib.request import urlopen
 def passing(name):
     url = f"http://consul:8500/v1/health/service/{name}?passing=true"
     return [item["Service"] for item in json.load(urlopen(url, timeout=3))]
 internal = passing("stub-internal")
 for service in internal:
-    url = f"http://{service['Address']}:9000/internal/v1/holds"
-    assert json.load(urlopen(url, timeout=3))["port"] == 9000
+    ready = json.load(urlopen(f"http://{service['Address']}:9000/ready", timeout=3))
+    assert ready["status"] == "ready"
+    assert ready["VERSION"] and ready["CONFIG_VERSION"] and ready["instance"]
+    try:
+        urlopen(f"http://{service['Address']}:9000/internal/v1/holds", timeout=3)
+    except HTTPError as err:
+        assert err.code == 401
+    else:
+        raise AssertionError("internal listener must reject unauthenticated requests")
 with urlopen("http://edge-auth:8000/verify", timeout=3) as response:
     assert response.headers["X-User-Roles"] == "SHIPPER"
     assert response.headers["X-Correlation-Id"]
 print(json.dumps([passing("stub"), internal]))
 """)
     public, internal = registrations
-    assert len(public) == len(internal) == 2
+    assert len(public) == len(internal) == 3
     assert {s["Address"] for s in public} == {s["Address"] for s in internal}
     assert all(s["Port"] == 8000 and "traefik.enable=true" in s["Tags"] for s in public)
     assert all(s["Port"] == 9000 and not s["Tags"] for s in internal)

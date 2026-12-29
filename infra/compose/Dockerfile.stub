@@ -1,0 +1,19 @@
+FROM python:3.12-slim
+
+ARG VERSION=0.2.0
+ARG CONFIG_VERSION=dev
+
+ENV VERSION=${VERSION} \
+    CONFIG_VERSION=${CONFIG_VERSION} \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /app
+
+COPY libs/platform /tmp/libs/platform
+RUN python -m pip install --no-cache-dir "/tmp/libs/platform[django,auth]" "psycopg2-binary>=2.9,<3" \
+    && rm -rf /tmp/libs/platform
+
+COPY infra/compose/stub.py /app/stub.py
+
+CMD ["python", "-u", "/app/stub.py", "web"]

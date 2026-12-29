@@ -408,3 +408,203 @@ The T11 event schemas are not yet available. Confirm required fields,
 nullability, identifier formats, numeric bounds, timestamp formats, enums and
 additional-property rules against the frozen schemas. Free-text credential
 patterns are heuristic. Producers must exclude secrets and personal names.
+
+## Shared typed configuration
+
+`freight_platform.config` provides fail-fast, immutable, standard-library
+configuration loading for platform services (T26 Phase 1, LLD §§8.10–8.11). It
+replaces scattered `os.getenv()` calls with explicit startup validation and
+prevents services from running with malformed ports, durations, URLs, or missing
+secret files.
+
+### Loading settings
+
+Call `PlatformSettings.load()` explicitly at service startup (not at module
+import time). Pass an isolated `Mapping[str, str]` in unit tests so tests never
+mutate `os.environ`.
+
+```python
+from freight_platform.config import ConfigurationError, PlatformSettings, load_secret
+
+try:
+    settings = PlatformSettings.load()
+    db_password = load_secret("DB_PASSWORD")
+except ConfigurationError as exc:
+    raise SystemExit(f"Invalid configuration: {exc}") from None
+
+# Reveal the secret only at the boundary that needs it:
+connect(host=settings.redis_host, password=db_password.reveal())
+```
+
+### Supported settings
+
+| Environment variable | Field | Type | Default / Required | Validation |
+| --- | --- | --- | --- | --- |
+| `FREIGHT_ENV` | `freight_env` | `str` | `"development"` | One of `development`, `lab`, `test`, `loadtest`, `production` |
+| `INFRA_CONSUL_URL` | `consul_url` | `str` | **Required** | `http`/`https` base URL, no credentials, dangling `:`, path (`""` or `"/"`; single trailing `/` normalized away), `?`, or `#`; port `1–65535` |
+| `INFRA_RABBITMQ_HOST` | `rabbitmq_host` | `str` | **Required** | Hostname without scheme or port |
+| `INFRA_REDIS_HOST` | `redis_host` | `str` | **Required** | Hostname without scheme or port |
+| `INFRA_STUB_PORT` | `stub_port` | `int` | `8000` | Integer `1–65535`, must differ from `INFRA_STUB_INTERNAL_PORT` |
+| `INFRA_STUB_INTERNAL_PORT` | `stub_internal_port` | `int` | `9000` | Integer `1–65535`, must differ from `INFRA_STUB_PORT` |
+| `POLICY_CHECK_INTERVAL` | `check_interval` | `timedelta` | `2s` | Positive duration (`ms`, `s`, `m`, `h`) |
+| `POLICY_CHECK_TIMEOUT` | `check_timeout` | `timedelta` | `500ms` | Positive duration, strictly shorter than `POLICY_CHECK_INTERVAL` |
+| `POLICY_DEREGISTER_AFTER` | `deregister_after` | `timedelta` | `30s` | Positive duration, strictly greater than `POLICY_CHECK_INTERVAL` |
+| `POLICY_CACHE_ENABLED` | `cache_enabled` | `bool` | `true` | Case-insensitive `true` or `false` (local platform option; not yet in `base.env`) |
+
+Duration values use a positive integer (up to 9 digits) immediately followed by
+`ms`, `s`, `m`, or `h` (for example `500ms`, `2s`, `5m`, `1h`). Zero, negative,
+fractional, whitespace-padded, and unsupported units are rejected.
+
+### Validation behavior
+
+- Surrounding whitespace and empty strings are rejected for every setting.
+- Missing required settings report `<KEY> is required`.
+- Validation collects errors across all settings and raises a single
+  `ConfigurationError` identifying each invalid key without exposing secret
+  values.
+- Cross-field rules enforce `INFRA_STUB_PORT != INFRA_STUB_INTERNAL_PORT`,
+  `POLICY_CHECK_TIMEOUT < POLICY_CHECK_INTERVAL`, and
+  `POLICY_DEREGISTER_AFTER > POLICY_CHECK_INTERVAL`.
+
+### Secret files (`*_FILE`)
+
+Use `load_secret(name, environ=None)` for secrets. It:
+
+- Requires an uppercase key name without a `_FILE` suffix.
+- Reads only from `{name}_FILE` (never falling back to plain `{name}`).
+- Requires an absolute path (for example `/run/secrets/matching_password` in
+  production or a `tmp_path` file in tests).
+- Enforces a 64 KiB size limit, valid UTF-8, no NUL bytes, and nonempty content.
+- Strips at most one trailing `\r\n` or `\n`, preserving internal newlines.
+- Wraps the value in `Secret`, whose `repr()` and `str()` always return
+  `Secret(<redacted>)`. Call `.reveal()` only where the secret is consumed.
+- Raises `ConfigurationError` without secret contents or chained tracebacks.
+
+### Configuration precedence
+
+LLD §8.10 defines precedence from lowest to highest:
+
+1. Code defaults (in `PlatformSettings.load()`).
+2. `infra/config/base.env`.
+3. Profile files (`lab.env`, `test.env`, `loadtest.env`).
+4. Compose `environment:` overrides.
+5. Secret files (`*_FILE` under `/run/secrets`).
+
+Docker Compose resolves layers 2–4 into the container's effective environment
+before Python starts. `freight_platform.config` intentionally does not parse
+`.env` files itself: it layers code defaults beneath the effective environment
+mapping (layers 1–4) and resolves secrets strictly from `*_FILE` (layer 5), so
+a secret file always overrides any plain environment variable of the same name.
+
+### Adding new fields safely
+
+Add a field to `PlatformSettings` with an explicit type, parse it in
+`PlatformSettings.load()` using the existing `_Reader` helpers (`text`, `port`,
+`duration`, `host`, `url`, `boolean`), enforce any cross-field invariants
+before raising `ConfigurationError`, and add unit tests covering valid values,
+invalid boundaries, and error messages.
+
+### Testing without mutating `os.environ`
+
+```python
+from freight_platform.config import PlatformSettings
+
+settings = PlatformSettings.load(
+    {
+        "INFRA_CONSUL_URL": "http://consul:8500",
+        "INFRA_RABBITMQ_HOST": "rabbitmq",
+        "INFRA_REDIS_HOST": "redis",
+        "FREIGHT_ENV": "test",
+    }
+)
+```
+
+For secrets, write a file under pytest's `tmp_path` fixture and pass
+`{"MY_SECRET_FILE": str(path)}` to `load_secret("MY_SECRET", env)`.
+
+## Readiness metadata and Consul registration (T26 Phase 2)
+
+`make_ready_view()` and `health_urlpatterns()` accept optional keyword-only
+`version`, `config_version`, and `instance` arguments. Omitting them preserves
+the minimal T02 response body (`{"status": "ready"}` / `{"status": "not_ready"}`).
+When supplied, `/ready` includes `VERSION`, `CONFIG_VERSION`, and `instance` on
+both HTTP `200` and HTTP `503`. Build/runtime metadata (`VERSION`,
+`CONFIG_VERSION`, and container hostname/instance ID) is supplied by each
+service entrypoint rather than added to `PlatformSettings`.
+
+`freight_platform.consul` builds and maintains the two Consul registrations per
+instance using `PlatformSettings` (`check_interval`, `check_timeout`,
+`deregister_after`, `stub_port`, `stub_internal_port`):
+
+- Public service `<name>` (`ID`: `<name>-<instance>`, default port `8000`):
+  includes `traefik.enable=true`,
+  `traefik.http.services.<name>.loadbalancer.server.port=<port>`, and any
+  deduplicated caller-supplied `public_tags` (for example `freight.lab-stub` on
+  the T03 stub).
+- Internal service `<name>-internal` (`ID`: `<name>-internal-<instance>`,
+  default port `9000`): always registered with `Tags: []` (no Traefik tags).
+- Both register an HTTP `GET /ready` check (default `2s` interval, `500ms`
+  timeout, `30s` deregistration after critical).
+
+`ConsulRegistrar` runs reconciliation in a background daemon thread so startup
+is never blocked when Consul is down. It retries on failure, isolates
+per-service registration and deregistration errors, and skips re-registering
+unchanged services so passing checks are not reset. Drift detection covers
+`Service`, `Address`, `Port`, and `Tags` returned by `/v1/agent/services`; it
+does not inspect `/v1/agent/checks`, because consistent with LLD §8.10 (no hot
+reload) health-check changes require container recreation.
+
+## Listener separation and audience enforcement (T26 Phase 3)
+
+`freight_platform.listeners` defines declarative listener contracts aligned
+with Phase 2 Consul ports (`build_listener_specs(settings)`):
+
+- Public listener (`port=8000`, audience `freight-api`): serves `/api/v1/...`,
+  rejects `/internal` and `/internal/...` (and traversal/double-slash variants)
+  with HTTP `404`.
+- Internal listener (`port=9000`, audience `freight-internal`): serves
+  `/internal/v1/...` only, returning HTTP `404` for public/unknown routes.
+- `/health` and `/ready` remain unauthenticated probes on both listeners.
+- `/_lab/...` routes are rejected unless `lab_enabled=True` on the public
+  listener with `freight_env="lab"`, and still require valid `freight-api`
+  bearer authentication (no auth bypass).
+- Missing, malformed, invalid, or wrong-audience tokens return HTTP `401`.
+- Valid `freight-internal` tokens whose role is not `SERVICE` or whose `sub` is
+  not in `allowed_callers` return HTTP `403`.
+
+`make_listener_middleware(guard, *, drain_gate=None)` enforces `guard` before
+view dispatch and optionally integrates `RequestDrainGate`: non-probe requests
+arriving after shutdown begins receive HTTP `503` without incrementing
+in-flight counts, and admitted requests always call `exit()` in a `finally`
+block.
+
+Note: `freight_platform.listeners` enforces the boundary inside each listener
+application; it does **not** bind TCP sockets itself. Service entrypoints and
+Compose must run separate public (`8000`) and internal (`9000`) processes with
+distinct `ListenerGuard` and `TokenVerifier` instances.
+
+## SIGTERM lifecycle and graceful drain (T26 Phase 4)
+
+`freight_platform.lifecycle` coordinates ordered, idempotent shutdown:
+
+1. `begin_shutdown`: marks `ShutdownState` and closes `RequestDrainGate`.
+2. `deregister`: calls `registrar.stop(deregister=True)`.
+3. `ready_503`: `/ready` now returns HTTP `503`.
+4. `pre_drain_wait`: waits `5.0s` (`DEFAULT_PRE_DRAIN_WAIT`).
+5. `drain`: waits up to `30.0s` (`DEFAULT_DRAIN_TIMEOUT`) for in-flight
+   requests to complete.
+6. `complete`: returns `ShutdownReport`, including `registrar_stopped=False`
+   when a registrar thread remained alive past its join timeout.
+
+For multi-worker servers, use `SharedShutdownState(flag_path)` so all workers
+in the same container observe shutdown immediately via an atomically written
+flag file (`tempfile` + `fsync` + `os.replace()`). Each container replica must
+use a private writable path (never a volume shared across replicas). Call
+`clear_shutdown_flag(flag_path)` once during container startup before workers
+start—never during normal request handling or shutdown.
+
+`build_role_lifecycle(role, ...)` supports `web`, `outbox`, `consumer`, and
+`timers`. Non-`web` roles never attach a web Consul registrar or HTTP drain
+gate. Keep migrations as one-shot jobs and scale `timers` independently of
+`web`. Compose should set `stop_grace_period >= 35s` to cover the 5 s pre-drain
+wait plus 30 s drain.
