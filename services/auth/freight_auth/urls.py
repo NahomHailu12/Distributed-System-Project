@@ -1,10 +1,13 @@
+import os
+
 from django.urls import path
-from freight_platform.health import ShutdownState, health_urlpatterns
+from freight_platform.health import health_urlpatterns
+from freight_platform.lifecycle import SharedShutdownState
 
 from .discovery import discovery, jwks
 from .views import Logout, Profile, Refresh, Token
 
-shutdown = ShutdownState()
+shutdown = SharedShutdownState(os.getenv("AUTH_SHUTDOWN_FILE"))
 urlpatterns = [
     *health_urlpatterns(shutdown),
     path("api/v1/auth/token", Token.as_view(), name="token"),

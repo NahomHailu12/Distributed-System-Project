@@ -5,9 +5,11 @@ services:
     command: [python, manage.py, bootstrap_auth]
     environment:
       AUTH_RUNTIME_PASSWORD_FILE: /run/secrets/auth_db_password
-    secrets: [auth_db_password]
+      AUTH_PUBLIC_KEY_FILE: /run/secrets/auth_issuer.pub
+    secrets: [auth_db_password, auth_issuer.pub]
 
   auth-service:
+    restart: unless-stopped
     profiles: [core, obs, full]
     scale: 2
     image: ${COMPOSE_PROJECT_NAME:-freight}-auth:0.2.0
@@ -19,13 +21,12 @@ services:
     secrets: [auth_db_password, auth_django, auth_issuer.pem]
     depends_on:
       auth-schema: {condition: service_completed_successfully}
-      consul: {condition: service_healthy}
     healthcheck:
       test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://localhost:8000/ready', timeout=2)"]
       interval: 2s
       timeout: 3s
       retries: 25
-    stop_grace_period: 40s
+    stop_grace_period: 50s
 
   auth-seed:
     profiles: [seed]
@@ -64,3 +65,5 @@ secrets:
     file: ../../run/secrets/auth_db.secret
   auth_issuer.pem:
     file: ../../run/secrets/auth_issuer.pem
+  auth_issuer.pub:
+    file: ../../run/secrets/auth_issuer.pub

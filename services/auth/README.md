@@ -73,9 +73,11 @@ checks Auth's database. The WSGI entrypoint validates the signing key.
 
 On a trusted Compose host, run from the repository root. The setup commands
 preserve existing credentials. The migration job uses the T03 bootstrap
-password to apply `platform_migrate` and grant the runtime role. Both issuer
-replicas wait for successful completion and register the same public key.
-Only the issuers mount the signing key. The explicit seed command runs with
+password to apply `platform_migrate`, register the public key from
+`auth_issuer.pub` and grant the runtime role. `prepare_auth.py` derives that
+file from the existing issuer key. Both replicas wait for the schema job,
+validate the active key and have only SELECT on `signing_keys`. Only the
+issuers mount the private key. The explicit seed command runs with
 lab credentials and a separate read-only seed directory.
 
 ```sh
@@ -97,6 +99,14 @@ python scripts/auth_demo.py --port 28443
 python scripts/auth_demo.py --port 28443 --service
 auth_compose down
 ```
+
+Auth starts when its schema is ready, even if Consul is unavailable. The
+shared registrar retries every second and reconciles registrations after
+Consul restarts. Hostname resolution retries twice at 200 ms intervals.
+On SIGTERM the supervisor sets a private flag shared by the workers, so
+`/ready` returns 503. It deregisters, waits five seconds for routing to
+converge, then signals Gunicorn to drain in-flight requests for up to 30
+seconds. Compose grants 50 seconds for the entire sequence.
 
 ## HTTP contract
 
@@ -151,7 +161,7 @@ python -m pip install -r services/auth/requirements-test.txt
 export FREIGHT_TEST_POSTGRES_DSN='postgresql:///auth_db?host=/path/to/private/socket'
 python -m pytest -q -rs
 python -m coverage run --source=services/auth/freight_auth -m pytest -q services/auth/tests
-python -m coverage report --fail-under=40
+python -m coverage report --fail-under=80
 ruff check .
 ruff format --check services/auth scripts/*auth*.py
 python services/auth/manage.py makemigrations --check --dry-run
@@ -205,4 +215,6 @@ should request client credentials from A1, refresh at about 80% of the
 300-second lifetime and verify `freight-internal` locally. T12 owns the
 full gateway chain. Schedule the platform's hourly idempotency purge
 when deploying. Tier 2 covers A6–A9,
-revocation on refresh reuse and overlapping signing-key rotation.
+revocation on refresh reuse and automated signing-key rotation. Verification
+and JWKS already support RETIRING keys until their optional retirement
+deadline. Only ACTIVE keys can sign new tokens.

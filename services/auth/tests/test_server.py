@@ -1,9 +1,10 @@
-import json
-from types import SimpleNamespace
-from unittest.mock import MagicMock
+import socket
+from functools import partial
+from unittest.mock import Mock
 
 import pytest
 from freight_auth import server
+from freight_platform.lifecycle import SharedShutdownState
 
 
 @pytest.mark.req("T04")
@@ -23,33 +24,46 @@ def test_public_registration_is_scoped():
 
 
 @pytest.mark.req("T04")
-def test_consul_recovery_and_shutdown(monkeypatch):
-    record = server.registration("replica", "172.18.0.2")
+def test_consul_recovery_and_shutdown(monkeypatch, tmp_path):
     calls = []
-    responses = iter([OSError(), {}, {record["ID"]: record}, {}])
+    flag = tmp_path / "shutdown"
+    shutdown = SharedShutdownState(flag)
+    worker = SharedShutdownState(flag)
+    assert not worker.is_shutting_down
+    registrar = Mock()
+    registrar.start.side_effect = lambda: calls.append("start")
 
-    def fake_open(request, timeout):
-        assert timeout == 2
-        response = MagicMock()
-        if isinstance(request, str):
-            data = next(responses)
-            if isinstance(data, OSError):
-                raise data
-            response.__enter__.return_value.read.return_value = json.dumps(data)
-        else:
-            calls.append(request.full_url)
-        return response
+    def deregister(**kwargs):
+        assert kwargs["deregister"] and worker.is_shutting_down
+        calls.append("deregister")
+        return {}
 
-    monkeypatch.setattr(server, "urlopen", fake_open)
-    waits = []
-    stop = SimpleNamespace(is_set=lambda: len(waits) == 4, wait=waits.append)
-    process = MagicMock()
+    registrar.stop.side_effect = deregister
+    process = Mock()
     process.poll.return_value = None
-    process.wait.return_value = 0
-    agent = "http://consul/v1/agent"
-    assert server.supervise(agent, record, process, stop) == 0
-    assert waits == [2, 1, 1, 1]
-    assert calls == [agent + "/service/register"] * 2 + [
-        agent + "/service/deregister/auth-service-replica"
-    ]
-    process.terminate.assert_called_once()
+    process.returncode = 0
+    process.terminate.side_effect = lambda: calls.append("terminate")
+    stop = server.Event()
+    stop.set()
+    monkeypatch.setattr(
+        server, "build_role_lifecycle", partial(server.build_role_lifecycle, sleep=calls.append)
+    )
+    assert server.supervise(registrar, shutdown, process, stop) == 0
+    assert calls == ["start", "deregister", 5.0, "terminate"]
+    process.wait.assert_called_once_with(timeout=32)
+
+
+@pytest.mark.req("T04")
+@pytest.mark.parametrize("failures", [1, 2, 3])
+def test_dns_retry_is_bounded(monkeypatch, failures):
+    lookup = Mock(side_effect=[socket.gaierror(socket.EAI_AGAIN)] * failures + ["172.18.0.2"])
+    sleep = Mock()
+    monkeypatch.setattr(server.socket, "gethostbyname", lookup)
+    monkeypatch.setattr(server.time, "sleep", sleep)
+    if failures == 3:
+        with pytest.raises(socket.gaierror):
+            server.resolve_address("replica")
+    else:
+        assert server.resolve_address("replica") == "172.18.0.2"
+    assert lookup.call_count == min(failures + 1, 3)
+    assert sleep.call_count == min(failures, 2)

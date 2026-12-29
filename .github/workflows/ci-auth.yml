@@ -4,7 +4,10 @@ on:
     paths:
       - 'services/auth/**'
       - 'libs/platform/**'
-      - 'infra/compose/auth*.yml'
+      - 'infra/compose/*.yml'
+      - 'infra/compose/migrate.sh'
+      - 'infra/gateway/**'
+      - 'scripts/prepare_core.py'
       - 'infra/config/base.env'
       - 'scripts/*auth*.py'
       - 'contracts/openapi/auth.yaml'
@@ -26,7 +29,7 @@ jobs:
       - run: python -m pip install -r services/auth/requirements.txt pytest==8.4.2 ruff==0.8.4
       - run: ruff check services/auth scripts/*auth*.py
       - run: ruff format --check services/auth scripts/*auth*.py
-      - run: python -m pytest -q services/auth/tests/test_config.py services/auth/tests/test_server.py
+      - run: python -m pytest -q services/auth/tests/test_auth_config.py services/auth/tests/test_server.py
 
   postgres:
     runs-on: ubuntu-24.04
@@ -51,7 +54,8 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -r services/auth/requirements.txt pytest==8.4.2 coverage==7.18.1
       - run: python -m coverage run --source=services/auth/freight_auth -m pytest -q -rs services/auth/tests
-      - run: python -m coverage report --show-missing --fail-under=40
+      - run: python -m coverage report --show-missing --fail-under=80
+      - run: python -m pytest -q libs/platform/tests/test_consul_readiness.py libs/platform/tests/test_lifecycle.py libs/platform/tests/test_config.py
 
   gateway:
     runs-on: ubuntu-24.04

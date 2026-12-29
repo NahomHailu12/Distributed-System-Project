@@ -3,6 +3,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from django.core.exceptions import ImproperlyConfigured
+from freight_platform.config import ConfigurationError, load_secret
 
 
 def required(name):
@@ -51,12 +52,9 @@ def read_secret(path):
     try:
         if not path.is_file() or (os.name == "posix" and path.stat().st_mode & 0o077):
             raise ImproperlyConfigured("Expected a private secret file")
-        value = path.read_text(encoding="utf-8").rstrip("\r\n")
-    except (OSError, UnicodeError):
+        return load_secret("AUTH_SECRET", {"AUTH_SECRET_FILE": str(path)}).reveal()
+    except (OSError, ConfigurationError):
         raise ImproperlyConfigured("Cannot read secret file") from None
-    if not value.strip():
-        raise ImproperlyConfigured("Empty secret file")
-    return value
 
 
 def secret(name):

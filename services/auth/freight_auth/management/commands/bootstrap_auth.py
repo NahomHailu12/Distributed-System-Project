@@ -16,6 +16,7 @@ class Command(BaseCommand):
         password = secret("AUTH_RUNTIME_PASSWORD_FILE")
         call_command("platform_migrate", verbosity=options["verbosity"])
         with transaction.atomic(), connection.cursor() as cursor:
+            call_command("register_signing_key", public_only=True)
             cursor.execute("SELECT 1 FROM pg_roles WHERE rolname='freight_auth'")
             if not cursor.fetchone():
                 cursor.execute("CREATE ROLE freight_auth")
@@ -27,7 +28,9 @@ class Command(BaseCommand):
             cursor.execute("GRANT CONNECT ON DATABASE auth_db TO freight_auth")
             cursor.execute("GRANT USAGE ON SCHEMA public TO freight_auth")
             cursor.execute("GRANT SELECT, UPDATE ON users, service_clients TO freight_auth")
-            cursor.execute("GRANT SELECT, INSERT ON signing_keys, audit_log TO freight_auth")
+            cursor.execute("REVOKE ALL ON signing_keys FROM freight_auth")
+            cursor.execute("GRANT SELECT ON signing_keys TO freight_auth")
+            cursor.execute("GRANT SELECT, INSERT ON audit_log TO freight_auth")
             cursor.execute(
                 "GRANT SELECT, INSERT, UPDATE ON refresh_tokens, idempotency_keys TO freight_auth"
             )

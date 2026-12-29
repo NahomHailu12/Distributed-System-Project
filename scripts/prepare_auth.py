@@ -34,6 +34,18 @@ def main():
         protect(key, 0o600)
         if key.samefile(DIRECTORY / "gateway.key"):
             raise SystemExit("Use a separate Auth signing key")
+        private = serialization.load_pem_private_key(key.read_bytes(), password=None)
+        if not isinstance(private, rsa.RSAPrivateKey) or private.key_size < 2048:
+            raise SystemExit("Expected a private RSA key of at least 2048 bits")
+        public = DIRECTORY / "auth_issuer.pub"
+        if public.exists() or public.is_symlink():
+            protect(public, 0o600)
+        public.write_bytes(
+            private.public_key().public_bytes(
+                serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+            )
+        )
+        protect(public, 0o600)
         directory = DIRECTORY.parent / "auth-seed"
         directory.mkdir(mode=0o700, exist_ok=True)
         protect(directory, 0o700)

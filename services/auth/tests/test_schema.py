@@ -1,3 +1,4 @@
+import os
 from io import StringIO
 from secrets import token_urlsafe
 
@@ -17,7 +18,10 @@ def test_required_settings_and_private_files(monkeypatch, tmp_path):
         database_port()
     path = tmp_path / "auth.secret"
     monkeypatch.setenv("AUTH_DB_PASSWORD_FILE", str(path))
-    for value, mode in [("", 0o600), (token_urlsafe(), 0o644)]:
+    cases = [("", 0o600)]
+    if os.name == "posix":
+        cases.append((token_urlsafe(), 0o644))
+    for value, mode in cases:
         path.write_text(value)
         path.chmod(mode)
         with pytest.raises(ImproperlyConfigured, match="AUTH_DB_PASSWORD_FILE"):
@@ -57,7 +61,7 @@ def test_forward_only_schema_and_health(auth_db):
 
 
 @pytest.mark.req("FR-17")
-def test_seeding_preserves_hashes_and_enforces_constraints(auth_db, credentials):
+def test_seeding_preserves_hashes_and_enforces_constraints(auth_db, credentials, monkeypatch):
     from django.contrib.auth.hashers import check_password
     from django.core.management import call_command
     from django.db import IntegrityError, transaction
@@ -79,6 +83,12 @@ def test_seeding_preserves_hashes_and_enforces_constraints(auth_db, credentials)
     output = StringIO()
     call_command("seed_auth", secrets_dir=auth_db, stdout=output)
     call_command("register_signing_key", stdout=output)
+    public = auth_db / "issuer.pub"
+    public.write_text(key.public_pem)
+    public.chmod(0o600)
+    monkeypatch.setenv("AUTH_PUBLIC_KEY_FILE", str(public))
+    monkeypatch.delenv("AUTH_SIGNING_KEY_FILE")
+    call_command("register_signing_key", public_only=True, stdout=output)
     assert hashes() == before and SigningKey.objects.get().kid == key.kid
     assert all(value not in output.getvalue() for value in credentials.values())
     with pytest.raises(IntegrityError), transaction.atomic():

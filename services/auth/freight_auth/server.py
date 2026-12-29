@@ -1,15 +1,17 @@
 """Supervise Gunicorn and the single Consul registration for this replica."""
 
-import json
 import os
 import signal
 import socket
 import subprocess
 import sys
+import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
-from urllib.request import Request, urlopen
 
-from django.core.management import execute_from_command_line
+from freight_platform.consul import ConsulClient, ConsulRegistrar
+from freight_platform.lifecycle import SharedShutdownState, build_role_lifecycle
 
 SERVICE = "auth-service"
 PORT = 8000
@@ -53,69 +55,74 @@ def registration(hostname, address):
     }
 
 
-def synchronize(agent, record):
-    with urlopen(f"{agent}/services", timeout=2) as response:
-        services = json.load(response)
-    if record["ID"] not in services:
-        request = Request(f"{agent}/service/register", json.dumps(record).encode(), method="PUT")
-        with urlopen(request, timeout=2):
-            pass
+def resolve_address(hostname):
+    for attempt in range(3):
+        try:
+            return socket.gethostbyname(hostname)
+        except socket.gaierror:
+            if attempt == 2:
+                raise
+            time.sleep(0.2)
 
 
-def supervise(agent, record, process, stop):
-    delay = 1
+def supervise(registrar, shutdown, process, stop):
+    lifecycle = build_role_lifecycle("web", shutdown, registrar=registrar)
     try:
+        registrar.start()
         while not stop.is_set() and process.poll() is None:
-            try:
-                synchronize(agent, record)
-                delay = 1
-            except (OSError, ValueError):
-                delay = min(delay * 2, 5)
-            stop.wait(delay)
+            stop.wait(0.25)
     finally:
         try:
-            request = Request(f"{agent}/service/deregister/{record['ID']}", method="PUT")
-            with urlopen(request, timeout=2):
-                pass
-        except OSError:
-            pass
+            if process.poll() is None:
+                # The flag is visible across workers. Gunicorn owns the actual
+                # request drain, so the supervisor needs no process-local gate.
+                lifecycle.shutdown()
+            else:
+                registrar.stop()
         finally:
             if process.poll() is None:
                 process.terminate()
-            return_code = process.wait(timeout=35)
-    return return_code
+            try:
+                process.wait(timeout=32)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=2)
+    return process.returncode
 
 
 def main():
     hostname = socket.gethostname()
-    address = socket.gethostbyname(hostname)
+    address = resolve_address(hostname)
     record = registration(hostname, address)
-    agent = os.environ["INFRA_CONSUL_URL"].rstrip("/") + "/v1/agent"
+    client = ConsulClient(os.environ["INFRA_CONSUL_URL"])
+    registrar = ConsulRegistrar(client, [record], reconcile_interval=1, retry_delay=1)
     os.environ["AUTH_INSTANCE"] = record["ID"]
     os.environ["DJANGO_SETTINGS_MODULE"] = "freight_auth.settings"
-    execute_from_command_line(["manage.py", "register_signing_key"])
     stop = Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
-    process = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "gunicorn",
-            "freight_auth.wsgi:application",
-            "--bind",
-            f"0.0.0.0:{PORT}",
-            "--worker-class",
-            "gthread",
-            "--workers",
-            "4",
-            "--threads",
-            "5",
-            "--graceful-timeout",
-            "30",
-        ]
-    )
-    return supervise(agent, record, process, stop)
+    with TemporaryDirectory(prefix="freight-auth-") as directory:
+        flag = Path(directory) / "shutdown"
+        os.environ["AUTH_SHUTDOWN_FILE"] = str(flag)
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "gunicorn",
+                "freight_auth.wsgi:application",
+                "--bind",
+                f"0.0.0.0:{PORT}",
+                "--worker-class",
+                "gthread",
+                "--workers",
+                "4",
+                "--threads",
+                "5",
+                "--graceful-timeout",
+                "30",
+            ]
+        )
+        return supervise(registrar, SharedShutdownState(flag), process, stop)
 
 
 if __name__ == "__main__":

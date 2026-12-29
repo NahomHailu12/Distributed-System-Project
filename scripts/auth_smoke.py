@@ -126,11 +126,117 @@ def seed():
     assert sql("SELECT count(*) FROM service_clients") == "3"
     assert sql("SELECT pg_has_role('freight_monitor','pg_monitor','member')") == "t"
     assert sql("SELECT has_table_privilege('freight_auth','audit_log','UPDATE')") == "f"
+    assert sql("SELECT has_table_privilege('freight_auth','signing_keys','SELECT')") == "t"
+    for permission in ("INSERT", "UPDATE", "DELETE", "TRUNCATE"):
+        assert (
+            sql(f"SELECT has_table_privilege('freight_auth','signing_keys','{permission}')") == "f"
+        )
     assert sql("SELECT count(*) FROM signing_keys WHERE public_pem LIKE '%PRIVATE%'") == "0"
     print(
         "Migration replay, monitoring role, 6 users, 3 clients, unchanged hashes "
         "and public PEM: PASS"
     )
+
+
+def start_without_consul():
+    compose("up", "-d", "--wait", "--wait-timeout", "120", "auth-service")
+    assert not compose("ps", "-q", "consul")
+    assert len(compose("ps", "-q", "auth-service").splitlines()) == 2
+    print("Both issuers ready before Consul startup: PASS")
+    compose("up", "-d", "--wait", "--wait-timeout", "120", "traefik")
+    return wait_ready()
+
+
+def verify_shutdown(records, token):
+    """Hold a profile lookup in PostgreSQL while the replica receives SIGTERM."""
+    target = records[0][0].removeprefix("auth-service-")
+    containers = json.loads(
+        run("docker", "inspect", *compose("ps", "-q", "auth-service").splitlines())
+    )
+    victim = next(item for item in containers if item["Config"]["Hostname"] == target)
+    survivor = next(item for item in containers if item["Id"] != victim["Id"])
+    address = records[0][1]
+    probe = """import sys, urllib.request, urllib.error
+request = urllib.request.Request('http://' + sys.argv[1] + ':8000' + sys.argv[2],
+                                 headers={'Host': 'localhost'})
+token = sys.stdin.read()
+if token:
+    request.add_header('Authorization', 'Bearer ' + token)
+try:
+    with urllib.request.urlopen(request, timeout=20) as response:
+        print(response.status)
+except urllib.error.HTTPError as error:
+    print(error.code)
+"""
+
+    def probe_replica(path, bearer=""):
+        return run(
+            "docker",
+            "exec",
+            "-i",
+            survivor["Id"],
+            "python",
+            "-c",
+            probe,
+            address,
+            path,
+            stdin=bearer.encode(),
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        lock = subprocess.Popen(
+            [
+                *COMPOSE,
+                "exec",
+                "-T",
+                "auth-db",
+                "psql",
+                "-X",
+                "-qAt",
+                "-U",
+                "postgres",
+                "-d",
+                "auth_db",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        )
+        try:
+            lock.stdin.write(b"BEGIN; LOCK TABLE users IN ACCESS EXCLUSIVE MODE; SELECT 1;\n")
+            lock.stdin.flush()
+            assert lock.stdout.readline().strip() == b"1"
+            profile = pool.submit(probe_replica, PROFILE, token)
+            deadline = time.monotonic() + 10
+            while (
+                sql(
+                    "SELECT count(*) FROM pg_stat_activity WHERE usename='freight_auth' "
+                    "AND wait_event_type='Lock'"
+                )
+                == "0"
+            ):
+                assert time.monotonic() < deadline, "Profile request did not reach the database"
+                time.sleep(0.1)
+            stopping = pool.submit(run, "docker", "stop", "--time", "50", victim["Id"])
+            deadline = time.monotonic() + 5
+            while probe_replica("/ready") != "503":
+                assert time.monotonic() < deadline, "Readiness did not change during shutdown"
+                time.sleep(0.1)
+            assert not profile.done()
+            registry = run(
+                "docker",
+                "exec",
+                survivor["Id"],
+                "python",
+                "-c",
+                "import urllib.request; print(urllib.request.urlopen("
+                "'http://consul:8500/v1/agent/services', timeout=2).read().decode())",
+            )
+            assert records[0][0] not in json.loads(registry)
+        finally:
+            lock.communicate(b"ROLLBACK;\n", timeout=10)
+        assert profile.result(timeout=15) == "200"
+        stopping.result(timeout=50)
+    print("Shutdown: readiness 503, Consul deregistration and in-flight profile 200: PASS")
 
 
 def verify_routes():
@@ -385,8 +491,7 @@ def main():
     run(sys.executable, "scripts/prepare_auth.py")
     try:
         compose("build", "auth-schema")
-        compose("up", "-d", "--wait", "--wait-timeout", "120", "auth-service", "traefik")
-        records = wait_ready()
+        records = start_without_consul()
         print("Consul passing:", records)
         seed()
         verify_routes()
@@ -397,6 +502,7 @@ def main():
         wait_ready(records)
         print(f"Consul restart and HTTPS recovery: {time.monotonic() - start:.2f}s")
         verify_secrets(tokens)
+        verify_shutdown(records, tokens["replacement"]["accessToken"])
         gate()
     finally:
         compose("down")
