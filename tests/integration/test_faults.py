@@ -32,7 +32,7 @@ def wait_for_pair(tls):
     while time.monotonic() < until:
         try:
             pair = passing()
-            if len(pair) == 2 and {route(tls) for _ in range(4)} == pair:
+            if len(pair) == 3 and {route(tls) for _ in range(12)} == pair:
                 return pair
         except (OSError, URLError):
             pass

@@ -73,9 +73,10 @@ def main():
     pull = 0.0
     if not args.cached:
         start = time.monotonic()
-        subprocess.run([*compose, "pull", "--quiet"], check=True)
+        subprocess.run([*compose, "pull", "--quiet", "--ignore-buildable"], check=True)
         pull = time.monotonic() - start
         print(f"Image pull {pull:.2f}s", flush=True)
+    subprocess.run([*compose, "build", "stub"], check=True)
     start = time.monotonic()
     try:
         subprocess.run(

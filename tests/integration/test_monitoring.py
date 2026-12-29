@@ -111,7 +111,11 @@ def test_monitoring():
             targets = json.load(response)["data"]["activeTargets"]
         targets = [t for t in targets if t["scrapePool"] == "consul"]
         healthy = [t for t in targets if t["health"] == "up"]
-        if expected <= {t["labels"]["service"] for t in healthy} and len(healthy) >= 9:
+        if (
+            expected <= {t["labels"]["service"] for t in healthy}
+            and len(healthy) >= 10
+            and len(query(PROM, "pg_up == 1")) == 4
+        ):
             break
         if time.monotonic() > deadline:
             break
@@ -128,7 +132,7 @@ def test_monitoring():
     print(json.dumps(summary, indent=2))
     assert len({t["scrapeUrl"] for t in healthy}) >= 6
     assert expected <= {t["labels"]["service"] for t in healthy}
-    assert len(query(PROM, "freight_stub_requests_total")) == 2
+    assert len(query(PROM, "freight_stub_requests_total")) == 3
     assert len(query(PROM, "pg_up == 1")) == 4
     assert query(PROM, "redis_up == 1")
     assert query(PROM, "rabbitmq_build_info")
@@ -136,10 +140,10 @@ def test_monitoring():
     deadline = time.monotonic() + 30
     while True:
         samples = query(PROM, 'container_memory_usage_bytes{name=~"' + PROJECT + '-stub-.*"}')
-        if len(samples) == 2 or time.monotonic() >= deadline:
+        if len(samples) == 3 or time.monotonic() >= deadline:
             break
         time.sleep(1)
-    if len(samples) != 2:
+    if len(samples) != 3:
         raw = subprocess.check_output(
             [
                 "docker",
@@ -162,14 +166,18 @@ def test_monitoring():
         ]
         print("cAdvisor memory series (id, name)", summary)
         subprocess.run(["docker", "logs", "--tail", "12", f"{PROJECT}-cadvisor-1"], check=False)
-    assert {s["metric"]["name"] for s in samples} == {f"{PROJECT}-stub-1", f"{PROJECT}-stub-2"}
+    assert {s["metric"]["name"] for s in samples} == {
+        f"{PROJECT}-stub-1",
+        f"{PROJECT}-stub-2",
+        f"{PROJECT}-stub-3",
+    }
     assert all(float(s["value"][1]) > 0 for s in samples)
     for sample in samples:
         print(f'cAdvisor {sample["metric"]["name"]} memory: {sample["value"][1]} bytes')
     password = (ROOT / "run/secrets/grafana.secret").read_text().strip()
     auth = base64.b64encode(f"admin:{password}".encode()).decode()
     base = GRAFANA + "/api/datasources/proxy/uid/freight-prometheus"
-    assert len(query(base, "freight_stub_requests_total", {"Authorization": "Basic " + auth})) == 2
+    assert len(query(base, "freight_stub_requests_total", {"Authorization": "Basic " + auth})) == 3
     with urlopen(PROM + "/api/v1/rules", timeout=8) as response:
         rules = json.load(response)["data"]["groups"]
     assert any(rule["name"] == "MissingFreightTarget" for group in rules for rule in group["rules"])
@@ -197,7 +205,7 @@ def test_registry_recovers_after_consul_restart():
             }
 
     expected = targets()
-    assert len(expected) == 9
+    assert len(expected) == 10
     before = started(container)
     registrar_start = started(registrar)
     subprocess.run(["docker", "restart", container], timeout=30, check=True)
@@ -209,7 +217,7 @@ def test_registry_recovers_after_consul_restart():
                 registered = json.load(response)
             if expected <= registered.keys() and targets() == expected:
                 assert started(registrar) == registrar_start
-                print("Consul restored all nine targets without restarting the registrar")
+                print("Consul restored all ten targets without restarting the registrar")
                 return
         except OSError:
             pass

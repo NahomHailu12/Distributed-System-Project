@@ -23,16 +23,23 @@ x-postgres: &postgres
     retries: 20
 x-stub: &stub
   restart: unless-stopped
-  image: python:3.12-alpine
+  build:
+    context: ../..
+    dockerfile: infra/compose/Dockerfile.stub
+    args:
+      VERSION: ${FREIGHT_VERSION:-0.2.0}
+      CONFIG_VERSION: ${FREIGHT_CONFIG_VERSION:-dev}
+  image: freight-stub:${FREIGHT_VERSION:-0.2.0}
   profiles: *profiles
+  stop_grace_period: 40s
   environment:
     FREIGHT_LAB_STUBS: ${FREIGHT_LAB_STUBS:-0}
+    VERSION: ${FREIGHT_VERSION:-0.2.0}
+    CONFIG_VERSION: ${FREIGHT_CONFIG_VERSION:-dev}
   env_file:
     - ../config/base.env
     - ../config/lab.env
-  volumes:
-    - ./stub.py:/app/stub.py:ro
-  command: [python, -u, /app/stub.py]
+  command: [python, -u, /app/stub.py, web]
   healthcheck:
     test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)"]
     interval: 5s
@@ -115,7 +122,16 @@ services:
 
   stub:
     <<: *stub
-    scale: 2
+    scale: 3
+    environment:
+      FREIGHT_LAB_STUBS: ${FREIGHT_LAB_STUBS:-0}
+      VERSION: ${FREIGHT_VERSION:-0.2.0}
+      CONFIG_VERSION: ${FREIGHT_CONFIG_VERSION:-dev}
+      STUB_DB_HOST: matching-db
+      STUB_DB_NAME: matching_db
+      STUB_DB_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/matching_password
+    secrets: [matching_password]
     depends_on:
       consul:
         condition: service_healthy
@@ -126,6 +142,39 @@ services:
       ledger-migrate:
         condition: service_completed_successfully
 
+  stub-outbox:
+    <<: *stub
+    profiles: [roles]
+    command: [python, -u, /app/stub.py, outbox]
+    healthcheck:
+      disable: true
+    depends_on:
+      matching-migrate:
+        condition: service_completed_successfully
+        required: false
+
+  stub-consumer:
+    <<: *stub
+    profiles: [roles]
+    command: [python, -u, /app/stub.py, consumer]
+    healthcheck:
+      disable: true
+    depends_on:
+      matching-migrate:
+        condition: service_completed_successfully
+        required: false
+
+  stub-timers:
+    <<: *stub
+    profiles: [roles]
+    command: [python, -u, /app/stub.py, timers]
+    healthcheck:
+      disable: true
+    depends_on:
+      matching-migrate:
+        condition: service_completed_successfully
+        required: false
+
   edge-auth:
     <<: *stub
     depends_on:
@@ -134,6 +183,8 @@ services:
     environment:
       EDGE_AUTH_STUB: "true"
       FREIGHT_LAB_STUBS: ${FREIGHT_LAB_STUBS:-0}
+      VERSION: ${FREIGHT_VERSION:-0.2.0}
+      CONFIG_VERSION: ${FREIGHT_CONFIG_VERSION:-dev}
 
   traefik:
     image: traefik:v3.7.14
