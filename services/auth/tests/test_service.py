@@ -105,8 +105,9 @@ def test_discovery_and_public_keys(client, monkeypatch, auth_db, credentials):
         )
     )
     path.chmod(0o600)
-    monkeypatch.setenv("AUTH_SIGNING_KEY_FILE", str(path))
-    private, kid, pem = issuer_key()
+    with monkeypatch.context() as retiring_key:
+        retiring_key.setenv("AUTH_SIGNING_KEY_FILE", str(path))
+        private, kid, pem = issuer_key()
     record = SigningKey.objects.create(kid=kid, public_pem=pem, status="RETIRING")
     try:
         result = client.get(JWKS)
