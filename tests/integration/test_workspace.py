@@ -150,7 +150,7 @@ def test_gateway_templates_and_ci():
     job = workflow["jobs"]["smoke"]
     steps = job["steps"]
     assert any("bash scripts/smoke-test.sh" in step.get("run", "") for step in steps)
-    assert any("./libs/platform[drf]" in step.get("run", "") for step in steps)
+    assert any("./libs/platform[drf,metrics]" in step.get("run", "") for step in steps)
     assert any(step.get("if") == "always()" and "upload-artifact" in step["uses"] for step in steps)
     assert "docker.sock" not in (gateway / "dynamic.yml").read_text()
 
