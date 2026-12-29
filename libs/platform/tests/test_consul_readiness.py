@@ -9,7 +9,6 @@ from io import BytesIO
 from unittest.mock import MagicMock
 
 import pytest
-
 from freight_platform.config import PlatformSettings
 from freight_platform.consul import (
     ConsulClient,

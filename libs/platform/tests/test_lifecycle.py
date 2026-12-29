@@ -10,7 +10,6 @@ import time
 from pathlib import Path
 
 import pytest
-
 from freight_platform.config import PlatformSettings
 from freight_platform.consul import ConsulRegistrar, build_service_registrations
 from freight_platform.health import ShutdownState, make_ready_view

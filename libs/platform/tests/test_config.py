@@ -5,7 +5,6 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
-
 from freight_platform.config import ConfigurationError, PlatformSettings, Secret, load_secret
 
 

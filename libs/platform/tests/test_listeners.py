@@ -3,7 +3,6 @@
 import json
 
 import pytest
-
 from freight_platform.config import PlatformSettings
 from freight_platform.consul import build_service_registrations
 from freight_platform.errors import PlatformError
@@ -294,7 +293,6 @@ class TestDjangoMiddlewareAdapter:
     def test_middleware_drain_gate_normal_exception_and_shutdown(self, django_app_for_review):
         from django.http import JsonResponse
         from django.test import RequestFactory
-
         from freight_platform.lifecycle import RequestDrainGate
 
         _, internal_spec = build_listener_specs(_settings())
