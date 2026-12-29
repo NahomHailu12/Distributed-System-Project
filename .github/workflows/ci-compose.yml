@@ -16,7 +16,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m pip install './libs/platform[drf]' -r services/auth/requirements-test.txt
+      - run: python -m pip install './libs/platform[drf,metrics]' -r services/auth/requirements-test.txt
       - run: make test
       - run: |
           umask 077
