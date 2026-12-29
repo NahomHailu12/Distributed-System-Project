@@ -48,7 +48,7 @@ password in `run/secrets/rabbitmq.secret`.
 
 ## Tests
 
-Install pytest, PyYAML and `./libs/platform[drf]` for the combined suite.
+Install pytest, PyYAML and `./libs/platform[drf,metrics]` for the combined suite.
 Run `python -m pytest -q tests/integration` for the
 configuration and listener tests. These use Compose's local config parser
 and Python loopback servers. To exercise the live stack, use a fresh,
