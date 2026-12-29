@@ -3,6 +3,8 @@ from hashlib import sha256
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, RSAPublicKey
 from django.core.exceptions import ImproperlyConfigured
+from django.db.models import Q
+from django.utils import timezone
 from freight_platform.errors import PlatformError
 from freight_platform.jwt import TokenVerifier
 
@@ -51,18 +53,27 @@ def public_key(record):
     return public
 
 
-class ActivePublicKeys:
-    """Resolve the current public key locally, without a network or a private key."""
+def verification_keys():
+    from .models import SigningKey
+
+    return SigningKey.objects.filter(
+        Q(status="ACTIVE")
+        | Q(status="RETIRING", retire_after__isnull=True)
+        | Q(status="RETIRING", retire_after__gt=timezone.now())
+    )
+
+
+class VerificationKeys:
+    """Use the same eligible keys as JWKS, selected by the token's kid."""
 
     def key(self, kid):
-        from .models import SigningKey
-
-        record = SigningKey.objects.filter(status="ACTIVE").first()
+        keys = verification_keys()
+        record = keys.filter(kid=kid).first()
         if not record:
-            raise PlatformError("AUTH_KEYS_UNAVAILABLE", "Verification key unavailable", 503)
-        if record.kid != kid:
+            if not keys.exists():
+                raise PlatformError("AUTH_KEYS_UNAVAILABLE", "Verification key unavailable", 503)
             raise PlatformError("INVALID_TOKEN", "Invalid access token", 401)
         return public_key(record)
 
 
-verifier = TokenVerifier(ActivePublicKeys(), audience="freight-api")
+verifier = TokenVerifier(VerificationKeys(), audience="freight-api")

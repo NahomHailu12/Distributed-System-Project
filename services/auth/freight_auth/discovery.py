@@ -7,13 +7,12 @@ from django.views.decorators.http import require_GET
 from freight_platform.errors import PlatformError
 from jwt.algorithms import RSAAlgorithm
 
-from .keys import public_key
-from .models import SigningKey
+from .keys import public_key, verification_keys
 
 
 @require_GET
 def jwks(request):
-    records = SigningKey.objects.filter(status__in=["ACTIVE", "RETIRING"]).order_by("kid")
+    records = verification_keys().order_by("kid")
     keys = []
     try:
         for record in records:

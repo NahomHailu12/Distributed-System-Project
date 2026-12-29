@@ -73,9 +73,13 @@ def test_denied_clients(client, credentials):
 
 
 @pytest.mark.req("FR-17")
-def test_discovery_and_public_keys(client, monkeypatch, auth_db):
+def test_discovery_and_public_keys(client, monkeypatch, auth_db, credentials):
+    from datetime import timedelta
+
+    import jwt
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
+    from django.utils import timezone
     from freight_auth.keys import issuer_key
     from freight_auth.models import SigningKey
 
@@ -102,7 +106,7 @@ def test_discovery_and_public_keys(client, monkeypatch, auth_db):
     )
     path.chmod(0o600)
     monkeypatch.setenv("AUTH_SIGNING_KEY_FILE", str(path))
-    _, kid, pem = issuer_key()
+    private, kid, pem = issuer_key()
     record = SigningKey.objects.create(kid=kid, public_pem=pem, status="RETIRING")
     try:
         result = client.get(JWKS)
@@ -112,8 +116,21 @@ def test_discovery_and_public_keys(client, monkeypatch, auth_db):
         for key in keys:
             assert set(key) == {"kid", "alg", "use", "kty", "n", "e"}
             assert (key["alg"], key["use"], key["kty"]) == ("RS256", "sig", "RSA")
-        record.status = "RETIRED"
+        tokens = login(client, credentials)
+        claims = jwt.decode(tokens["accessToken"], options={"verify_signature": False})
+        retiring = {
+            "accessToken": jwt.encode(claims, private, algorithm="RS256", headers={"kid": kid})
+        }
+        assert client.get(PROFILE, **bearer(retiring)).status_code == 200
+        assert client.get(PROFILE, **bearer(tokens)).status_code == 200
+        record.retire_after = timezone.now() - timedelta(seconds=1)
         record.save()
+        error(client.get(PROFILE, **bearer(retiring)), 401)
+        assert [k["kid"] for k in client.get(JWKS).json()["keys"]] == [active.pk]
+        record.status = "RETIRED"
+        record.retire_after = None
+        record.save()
+        error(client.get(PROFILE, **bearer(retiring)), 401)
         assert [k["kid"] for k in client.get(JWKS).json()["keys"]] == [active.pk]
     finally:
         record.delete()
