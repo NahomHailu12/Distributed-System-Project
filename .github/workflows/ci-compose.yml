@@ -16,11 +16,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m pip install './libs/platform[drf,metrics]' -r services/auth/requirements-test.txt
+      - run: python -m pip install './libs/platform[drf,auth,metrics]' -r services/auth/requirements-test.txt
       - run: make test
       - run: |
           umask 077
-          bash scripts/smoke-test.sh
+          FREIGHT_CONFIG_VERSION="${{ github.sha }}" bash scripts/smoke-test.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:

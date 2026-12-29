@@ -46,6 +46,35 @@ T12 must configure real routers with actual authentication and separate tags.
 The broker uses vhost `/` and user `freight`, with the local
 password in `run/secrets/rabbitmq.secret`.
 
+## T26 stub image, roles, and lifecycle checks
+
+`infra/compose/Dockerfile.stub` builds the `freight-stub` image from the
+repository root with `freight_platform[django,auth]` and `psycopg2-binary`.
+`infra/compose/stub.py` supports all four process roles via
+`build_role_lifecycle()`:
+
+- `web` (default): binds separate public (`8000`, `freight-api`) and internal
+  (`9000`, `freight-internal`) listeners with `ListenerGuard` and real RS256
+  `TokenVerifier` / `JwksCache`, registers both listeners with Consul
+  asynchronously, checks its local PostgreSQL database (`matching_db`) on
+  `/ready`, returns `VERSION`, `CONFIG_VERSION`, and `instance`, and drains
+  gracefully on `SIGTERM` (`stop_grace_period: 40s`, private shutdown flag).
+- `outbox`, `consumer`, `timers` (under Compose profile `roles`): stubbed
+  worker lifecycle shells without HTTP listeners or Consul web registrations
+  (domain processing loops are wired by each service).
+
+The `stub` service runs with `scale: 3`. All six live T26 lifecycle checks and
+the three-replica `/ready` verification live in
+`tests/integration/test_lifecycle_compose.py` and run automatically during
+`bash scripts/smoke-test.sh` (writing `results/<project>/replicas-ready.txt` as
+an uploaded CI artifact).
+
+```bash
+docker compose -f infra/compose/docker-compose.yml --profile core build stub
+FREIGHT_LAB_STUBS=1 FREIGHT_CONFIG_VERSION="$(git rev-parse --short HEAD)" \
+  docker compose -f infra/compose/docker-compose.yml --profile core up -d --wait
+```
+
 ## Tests
 
 Install pytest, PyYAML and `./libs/platform[drf,metrics]` for the combined suite.

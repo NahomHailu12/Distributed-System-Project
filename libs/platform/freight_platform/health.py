@@ -39,31 +39,66 @@ def health(request: Any) -> JsonResponse:
 
 
 def make_ready_view(
-    shutdown: ShutdownState, database_check: Callable[[], bool] = check_database
+    shutdown: ShutdownState,
+    database_check: Callable[[], bool] = check_database,
+    *,
+    version: str | None = None,
+    config_version: str | None = None,
+    instance: str | None = None,
 ) -> Callable[..., JsonResponse]:
-    """Build a readiness view that checks only the service's own database."""
+    """Build a readiness view that checks only the service's own database.
+
+    When ``version``, ``config_version``, or ``instance`` are provided, they are
+    included in the response body alongside ``status`` (LLD 8.10). Omitting them
+    preserves the minimal T02 response body.
+    """
+
+    def _payload(status: str) -> dict[str, str]:
+        body = {"status": status}
+        if version is not None:
+            body["VERSION"] = version
+        if config_version is not None:
+            body["CONFIG_VERSION"] = config_version
+        if instance is not None:
+            body["instance"] = instance
+        return body
 
     @require_safe
     def ready(request: Any) -> JsonResponse:
         if shutdown.is_shutting_down:
-            return JsonResponse({"status": "not_ready"}, status=503)
+            return JsonResponse(_payload("not_ready"), status=503)
         try:
             database_ready = database_check() is True
         except Exception:
             # Do not expose connection details in the response.
             database_ready = False
         if not database_ready or shutdown.is_shutting_down:
-            return JsonResponse({"status": "not_ready"}, status=503)
-        return JsonResponse({"status": "ready"})
+            return JsonResponse(_payload("not_ready"), status=503)
+        return JsonResponse(_payload("ready"))
 
     return ready
 
 
 def health_urlpatterns(
-    shutdown: ShutdownState, database_check: Callable[[], bool] = check_database
+    shutdown: ShutdownState,
+    database_check: Callable[[], bool] = check_database,
+    *,
+    version: str | None = None,
+    config_version: str | None = None,
+    instance: str | None = None,
 ) -> list[Any]:
     """Return URL patterns for /health and /ready for inclusion in a service."""
     return [
         path("health", health, name="health"),
-        path("ready", make_ready_view(shutdown, database_check), name="ready"),
+        path(
+            "ready",
+            make_ready_view(
+                shutdown,
+                database_check,
+                version=version,
+                config_version=config_version,
+                instance=instance,
+            ),
+            name="ready",
+        ),
     ]

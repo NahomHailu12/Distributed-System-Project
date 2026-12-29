@@ -51,7 +51,7 @@ def test_failed_migration_blocks_replicas():
         job = next(row for row in rows if row["Service"] == "matching-migrate")
         assert job["State"] == "exited" and job["ExitCode"] == 17
         replicas = [row for row in rows if row["Service"] == "stub"]
-        assert len(replicas) == 2
+        assert len(replicas) == 3
         assert all(row["State"] == "created" for row in replicas)
     finally:
         cleanup = compose("down")
