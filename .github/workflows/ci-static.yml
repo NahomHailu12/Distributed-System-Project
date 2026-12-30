@@ -40,6 +40,10 @@ jobs:
           fi
           docker run --rm -i hadolint/hadolint:v2.12.0 < /dev/null
           for f in "${files[@]}"; do
+            # Dockerfile-specific context filters are not Dockerfiles.
+            if [[ "$f" == *.dockerignore ]]; then
+              continue
+            fi
             echo "Checking $f"
             docker run --rm -i hadolint/hadolint:v2.12.0 < "$f"
           done

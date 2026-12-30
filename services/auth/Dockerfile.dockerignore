@@ -1,0 +1,15 @@
+*
+!libs/
+!libs/platform/
+!libs/platform/pyproject.toml
+!libs/platform/freight_platform/
+!libs/platform/freight_platform/**/
+!libs/platform/freight_platform/**/*.py
+!services/
+!services/auth/
+!services/auth/Dockerfile
+!services/auth/requirements.txt
+!services/auth/manage.py
+!services/auth/freight_auth/
+!services/auth/freight_auth/**/
+!services/auth/freight_auth/**/*.py

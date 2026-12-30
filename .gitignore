@@ -14,6 +14,7 @@ htmlcov/
 *.key
 *.pem
 run/secrets/
+run/auth-seed/
 infra/compose/.env
 .env.local
 
