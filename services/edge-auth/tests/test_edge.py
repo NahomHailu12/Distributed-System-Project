@@ -3,6 +3,7 @@ import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import Mock
 from uuid import UUID, uuid4
@@ -80,7 +81,23 @@ def test_verified_headers_override_spoofing(client, private):
     assert not response.content
     generated = client.get("/verify", headers=headers(issue(private)))
     UUID(generated.headers["X-Correlation-Id"])
-    assert 'edge_auth_requests_total{result="accepted"} 2.0' in client.get("/metrics").text
+    assert 'edge_auth_requests_total{result="success"} 2.0' in client.get("/metrics").text
+
+
+@pytest.mark.req("T05")
+def test_cache_hit_skips_signature_verification(private, monkeypatch):
+    fetch = Mock(return_value={"keys": [jwk(private)]})
+    keys = cache(fetch)
+    verifier = UserVerifier(keys)
+    token = issue(private)
+    assert verifier.verify(token) == (USER, "SHIPPER")
+    decode = Mock(wraps=jwt.decode)
+    monkeypatch.setattr(jwt, "decode", decode)
+    assert verifier.verify(token) == (USER, "SHIPPER")
+    decode.assert_not_called()
+    assert verifier.verify(issue(private)) == (USER, "SHIPPER")
+    decode.assert_called_once()
+    assert fetch.call_count == 1
 
 
 @pytest.mark.req("T05")
@@ -92,6 +109,7 @@ def test_denials(client, private):
         {"Authorization": "Bearer malformed"},
         [("Authorization", "Bearer " + valid)] * 2,
         headers(issue(private, exp=int(time.time()) - 10)),
+        headers(issue(private, exp=str(int(time.time()) + 900))),
         headers(issue(private, aud="freight-internal")),
         headers(issue(private, aud=["freight-api", "freight-internal"])),
         headers(issue(private, roles=["SERVICE"])),
@@ -122,7 +140,7 @@ def test_degraded_tracking_and_private_routes(client):
     assert client.get("/health").status_code == client.get("/ready").status_code == 200
     assert client.get("/api/v1/users/me").status_code == 404
     assert client.get("/.well-known/jwks.json").status_code == 404
-    assert "edge_auth_jwks_age_seconds" in client.get("/metrics").text
+    assert "jwks_age_seconds" in client.get("/metrics").text
     client.app.state.stopping = True
     assert client.get("/ready").status_code == 503
 
@@ -169,17 +187,29 @@ def test_rotation_and_bounded_refresh(private):
 
 
 @pytest.mark.req("T05")
-def test_token_cache_bound_and_expiry(private):
+def test_token_cache_bound_and_expiry(private, monkeypatch):
     keys = cache(lambda url: {"keys": [jwk(private)]})
-    now = [time.time()]
+    now = [int(time.time())]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(now[0], tz)
+
+    monkeypatch.setattr(jwt.api_jwt, "datetime", Clock)
     verifier = UserVerifier(keys, capacity=2, clock=lambda: now[0])
-    tokens = [issue(private) for _ in range(3)]
+    tokens = [issue(private, exp=now[0] + 900) for _ in range(3)]
     for token in tokens:
         verifier.verify(token)
     assert len(verifier.entries) == 2
     assert all(isinstance(digest, bytes) and len(digest) == 32 for digest in verifier.entries)
-    now[0] += 901
-    verifier.verify(tokens[-1])
+    now[0] += 904
+    assert verifier.verify(tokens[-1]) == (USER, "SHIPPER")
+    assert len(verifier.entries) == 1
+    now[0] += 1
+    with pytest.raises(PlatformError) as error:
+        verifier.verify(tokens[-1])
+    assert error.value.status_code == 401
     assert len(verifier.entries) == 1
 
 

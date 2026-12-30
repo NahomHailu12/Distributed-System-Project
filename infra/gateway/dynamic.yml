@@ -1,8 +1,10 @@
 http:
   middlewares:
-    stub-auth:
+    edge-auth:
       forwardAuth:
         address: http://edge-auth:8000/verify
+        trustForwardHeader: false
+        authRequestHeaders: [Authorization, X-Correlation-Id]
         authResponseHeaders: [X-User-Id, X-User-Roles, X-Correlation-Id]
 tls:
   stores:

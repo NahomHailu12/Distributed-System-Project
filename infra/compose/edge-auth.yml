@@ -1,0 +1,5 @@
+# Optional T05 demonstration. Load after auth.yml, with lab stubs disabled.
+services:
+  traefik:
+    volumes:
+      - ./edge-profile-route.yml:/etc/traefik/dynamic/edge-profile-route.yml:ro

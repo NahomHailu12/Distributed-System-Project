@@ -65,10 +65,15 @@ class UserVerifier:
         except ValueError:
             raise invalid_token() from None
 
-        if claims["exp"] > self.clock():
-            with self.lock:
-                self.entries[digest] = (claims["exp"], lookup.kid, lookup.selected, identity)
-                self.entries.move_to_end(digest)
-                if len(self.entries) > self.capacity:
-                    self.entries.popitem(last=False)
+        expires = claims["exp"]
+        if type(expires) is not int:
+            raise invalid_token()
+        # The shared verifier permits five seconds of clock skew. Never cache that grace period.
+        if expires <= self.clock():
+            return identity
+        with self.lock:
+            self.entries[digest] = (expires, lookup.kid, lookup.selected, identity)
+            self.entries.move_to_end(digest)
+            if len(self.entries) > self.capacity:
+                self.entries.popitem(last=False)
         return identity

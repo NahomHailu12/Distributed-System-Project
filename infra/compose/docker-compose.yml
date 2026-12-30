@@ -174,15 +174,22 @@ services:
         required: false
 
   edge-auth:
-    <<: *stub
-    depends_on:
-      auth-migrate:
-        condition: service_completed_successfully
+    profiles: *profiles
+    scale: 2
+    restart: unless-stopped
+    stop_grace_period: 40s
+    build:
+      context: ../..
+      dockerfile: services/edge-auth/Dockerfile
+    image: freight-edge-auth:0.2.0
     environment:
-      EDGE_AUTH_STUB: "true"
-      FREIGHT_LAB_STUBS: ${FREIGHT_LAB_STUBS:-0}
-      VERSION: ${FREIGHT_VERSION:-0.2.0}
-      CONFIG_VERSION: ${FREIGHT_CONFIG_VERSION:-dev}
+      INFRA_CONSUL_URL: http://consul:8500
+      FREIGHT_JWKS_URL: ${FREIGHT_JWKS_URL:-http://auth-service:8000/.well-known/jwks.json}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
 
   traefik:
     image: traefik:v3.7.14

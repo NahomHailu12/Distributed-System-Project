@@ -52,16 +52,6 @@ def error_response(error, correlation, **extra):
     return JSONResponse(body, status_code=error.status_code, headers={CORRELATION: correlation})
 
 
-async def refresh_keys(keys, stop):
-    # A known kid would otherwise remain cached after the issuer retires it.
-    while not stop.is_set():
-        await asyncio.to_thread(keys.initialize, attempts=1)
-        try:
-            await asyncio.wait_for(stop.wait(), timeout=30)
-        except TimeoutError:
-            continue
-
-
 def create_app(config=None, *, keys=None, registrar=None):
     config = config or Config.load()
     keys = keys or JwksCache(config.jwks_url, unavailable_code="AUTH_UNAVAILABLE")
@@ -70,16 +60,12 @@ def create_app(config=None, *, keys=None, registrar=None):
     requests = Counter(
         "edge_auth_requests_total", "ForwardAuth results", ["result"], registry=registry
     )
-    latency = Histogram(
-        "edge_auth_request_duration_seconds", "Verification latency", registry=registry
-    )
-    age = Gauge(
-        "edge_auth_jwks_age_seconds", "Seconds since JWKS refresh, -1 if cold", registry=registry
-    )
+    latency = Histogram("edge_auth_latency_seconds", "Verification latency", registry=registry)
+    age = Gauge("jwks_age_seconds", "Seconds since JWKS refresh, NaN if cold", registry=registry)
 
     def key_age():
         seconds = keys.age_seconds()
-        return -1 if seconds is None else seconds
+        return float("nan") if seconds is None else seconds
 
     age.set_function(key_age)
 
@@ -88,13 +74,12 @@ def create_app(config=None, *, keys=None, registrar=None):
         app.state.stopping = False
         service = registrar or await asyncio.to_thread(make_registrar, config)
         service.start()
-        stop = asyncio.Event()
-        warmup = asyncio.create_task(refresh_keys(keys, stop))
+        # After startup, only a missing kid can trigger the shared cache's rate-limited fetch.
+        warmup = asyncio.create_task(asyncio.to_thread(keys.initialize, attempts=1))
         try:
             yield
         finally:
             app.state.stopping = True
-            stop.set()
             await asyncio.to_thread(service.stop)
             await warmup
 
@@ -107,7 +92,7 @@ def create_app(config=None, *, keys=None, registrar=None):
             except PlatformError as exc:
                 requests.labels("unavailable" if exc.status_code == 503 else "denied").inc()
                 return error_response(exc, correlation)
-        requests.labels("accepted").inc()
+        requests.labels("success").inc()
         return Response(
             headers={
                 "X-User-Id": user,
