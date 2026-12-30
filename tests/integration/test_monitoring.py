@@ -141,7 +141,7 @@ def test_monitoring():
     # A healthy scrape can precede cAdvisor's first sample for a new container.
     deadline = time.monotonic() + 30
     while True:
-        samples = query(PROM, 'container_memory_usage_bytes{name=~"' + PROJECT + '-stub-.*"}')
+        samples = query(PROM, 'container_memory_usage_bytes{name=~"' + PROJECT + '-stub-[1-3]"}')
         if len(samples) == 3 or time.monotonic() >= deadline:
             break
         time.sleep(1)
