@@ -105,6 +105,7 @@ def test_monitoring():
         "rabbitmq",
         "cadvisor",
         "stub",
+        "edge-auth",
     }
     while True:
         with urlopen(PROM + "/api/v1/targets", timeout=8) as response:
@@ -113,7 +114,7 @@ def test_monitoring():
         healthy = [t for t in targets if t["health"] == "up"]
         if (
             expected <= {t["labels"]["service"] for t in healthy}
-            and len(healthy) >= 10
+            and len(healthy) >= 12
             and len(query(PROM, "pg_up == 1")) == 4
         ):
             break
@@ -133,13 +134,14 @@ def test_monitoring():
     assert len({t["scrapeUrl"] for t in healthy}) >= 6
     assert expected <= {t["labels"]["service"] for t in healthy}
     assert len(query(PROM, "freight_stub_requests_total")) == 3
+    assert len(query(PROM, 'jwks_age_seconds{service="edge-auth"}')) == 2
     assert len(query(PROM, "pg_up == 1")) == 4
     assert query(PROM, "redis_up == 1")
     assert query(PROM, "rabbitmq_build_info")
     # A healthy scrape can precede cAdvisor's first sample for a new container.
     deadline = time.monotonic() + 30
     while True:
-        samples = query(PROM, 'container_memory_usage_bytes{name=~"' + PROJECT + '-stub-.*"}')
+        samples = query(PROM, 'container_memory_usage_bytes{name=~"' + PROJECT + '-stub-[1-3]"}')
         if len(samples) == 3 or time.monotonic() >= deadline:
             break
         time.sleep(1)
@@ -205,7 +207,7 @@ def test_registry_recovers_after_consul_restart():
             }
 
     expected = targets()
-    assert len(expected) == 10
+    assert len(expected) == 12
     before = started(container)
     registrar_start = started(registrar)
     subprocess.run(["docker", "restart", container], timeout=30, check=True)
@@ -217,7 +219,7 @@ def test_registry_recovers_after_consul_restart():
                 registered = json.load(response)
             if expected <= registered.keys() and targets() == expected:
                 assert started(registrar) == registrar_start
-                print("Consul restored all ten targets without restarting the registrar")
+                print("Consul restored all twelve targets without restarting the registrar")
                 return
         except OSError:
             pass

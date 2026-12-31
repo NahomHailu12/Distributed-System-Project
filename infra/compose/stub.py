@@ -1,4 +1,4 @@
-"""T26 stub service and edge-auth stand-in built on freight_platform."""
+"""T26 stub service built on freight_platform."""
 
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
-from uuid import uuid4
 
 from freight_platform.config import ConfigurationError, PlatformSettings, load_secret
 from freight_platform.consul import ConsulClient, ConsulRegistrar, build_service_registrations
@@ -145,7 +144,6 @@ def _make_runtime(
         address = _validate_explicit_address(env["FREIGHT_ADDRESS"])
     else:
         address = _resolve_address(hostname)
-    edge = env.get("EDGE_AUTH_STUB") == "true"
     lab = settings.freight_env == "lab" and env.get("FREIGHT_LAB_STUBS") == "1"
     version = env.get("VERSION", "0.2.0")
     config_version = env.get("CONFIG_VERSION", "dev")
@@ -166,7 +164,7 @@ def _make_runtime(
         return _check_stub_database(db_host, db_name, db_user, db_password)
 
     jwks_file = env.get("FREIGHT_JWKS_FILE", "")
-    jwks_url = env.get("FREIGHT_JWKS_URL", "http://edge-auth:8000/.well-known/jwks.json")
+    jwks_url = env.get("FREIGHT_JWKS_URL", "http://auth-service:8000/.well-known/jwks.json")
     if jwks_file:
         cache = JwksCache(jwks_file, fetch=_fetch_jwks_from_file)
     else:
@@ -190,7 +188,6 @@ def _make_runtime(
         "settings": settings,
         "instance": instance,
         "address": address,
-        "edge": edge,
         "lab": lab,
         "version": version,
         "config_version": config_version,
@@ -219,7 +216,6 @@ def _make_handler(
     instance: str = runtime["instance"]
     version: str = runtime["version"]
     config_version: str = runtime["config_version"]
-    edge: bool = runtime["edge"]
     lab: bool = runtime["lab"]
     db_ready = runtime["db_ready"]
     started: float = runtime["started"]
@@ -284,7 +280,7 @@ def _make_handler(
                 )
                 return
 
-            if path == "/metrics" and not is_internal and not edge:
+            if path == "/metrics" and not is_internal:
                 with lock:
                     req_count = runtime["requests"]
                 body = (
@@ -298,19 +294,6 @@ def _make_handler(
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
-                return
-
-            if lab and edge and not is_internal and path == "/verify":
-                self.send_response(200)
-                self.send_header("X-User-Id", "00000000-0000-4000-8000-000000000001")
-                self.send_header("X-User-Roles", "SHIPPER")
-                correlation = self.headers.get("X-Correlation-Id") or str(uuid4())
-                self.send_header("X-Correlation-Id", correlation)
-                self.end_headers()
-                return
-
-            if edge:
-                self._send_json(404, {"error": "NOT_FOUND", "message": "Route not found"})
                 return
 
             # Lab-only /_lab/api/v1/ routes bypass ForwardAuth for T03 smoke checks.
@@ -396,7 +379,6 @@ def _make_handler(
 
 def _run_web(runtime: dict[str, Any]) -> int:
     settings: PlatformSettings = runtime["settings"]
-    edge: bool = runtime["edge"]
     lab: bool = runtime["lab"]
     instance: str = runtime["instance"]
     address: str = runtime["address"]
@@ -408,18 +390,16 @@ def _run_web(runtime: dict[str, Any]) -> int:
     shutdown_state = SharedShutdownState(flag_path)
     gate = RequestDrainGate(shutdown_state)
 
-    registrar: ConsulRegistrar | None = None
-    if not edge:
-        services = build_service_registrations(
-            settings,
-            service_name="stub",
-            instance=instance,
-            address=address,
-            public_port=public_spec.port,
-            internal_port=internal_spec.port,
-            public_tags=_build_lab_tags(public_spec.port, lab),
-        )
-        registrar = ConsulRegistrar(ConsulClient(settings.consul_url), services)
+    services = build_service_registrations(
+        settings,
+        service_name="stub",
+        instance=instance,
+        address=address,
+        public_port=public_spec.port,
+        internal_port=internal_spec.port,
+        public_tags=_build_lab_tags(public_spec.port, lab),
+    )
+    registrar = ConsulRegistrar(ConsulClient(settings.consul_url), services)
 
     coordinator = build_role_lifecycle(
         "web",
@@ -438,19 +418,16 @@ def _run_web(runtime: dict[str, Any]) -> int:
             _make_handler(runtime, shutdown_state, gate, is_internal=False),
         )
         servers.append(pub_server)
-        if not edge:
-            int_server = ThreadingHTTPServer(
-                ("", internal_spec.port),
-                _make_handler(runtime, shutdown_state, gate, is_internal=True),
-            )
-            servers.append(int_server)
+        int_server = ThreadingHTTPServer(
+            ("", internal_spec.port),
+            _make_handler(runtime, shutdown_state, gate, is_internal=True),
+        )
+        servers.append(int_server)
 
         for server in servers:
             threading.Thread(target=server.serve_forever, daemon=True).start()
 
-        if registrar is not None:
-            # Never block startup while Consul is unavailable.
-            registrar.start()
+        registrar.start()
 
         while not shutdown_state.is_shutting_down:
             time.sleep(0.1)

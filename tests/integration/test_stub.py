@@ -67,10 +67,9 @@ def test_registration_contract(stub_mod):
 
 
 @pytest.mark.req("T03")
-@pytest.mark.parametrize("role", ["public", "internal", "edge"])
+@pytest.mark.parametrize("role", ["public", "internal"])
 def test_listener_boundaries(stub_mod, role):
     rt = stub_mod["_make_runtime"]()
-    rt["edge"] = role == "edge"
     state = stub_mod["SharedShutdownState"](None)
     gate = stub_mod["RequestDrainGate"](state)
     handler = stub_mod["_make_handler"](rt, state, gate, is_internal=(role == "internal"))
@@ -109,14 +108,6 @@ def test_listener_boundaries(stub_mod, role):
                     with pytest.raises(HTTPError) as error:
                         urlopen(base + blocked, timeout=2)
                     assert error.value.code == 404
-            else:
-                with urlopen(base + "/verify", timeout=2) as response:
-                    assert response.status == 200
-                    assert response.headers["X-User-Roles"] == "SHIPPER"
-                    assert response.headers["X-Correlation-Id"]
-                with pytest.raises(HTTPError) as error:
-                    urlopen(base + "/metrics", timeout=2)
-                assert error.value.code == 404
         finally:
             server.shutdown()
             thread.join()

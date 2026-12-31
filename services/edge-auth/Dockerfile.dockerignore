@@ -1,0 +1,12 @@
+*
+!libs/
+!libs/platform/
+!libs/platform/pyproject.toml
+!libs/platform/freight_platform/
+!libs/platform/freight_platform/**/
+!libs/platform/freight_platform/**/*.py
+!services/
+!services/edge-auth/
+!services/edge-auth/requirements.txt
+!services/edge-auth/freight_edge/
+!services/edge-auth/freight_edge/*.py
