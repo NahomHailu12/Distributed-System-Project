@@ -1,0 +1,5 @@
+# Only the disposable T05 smoke project exposes the protected ping.
+services:
+  traefik:
+    volumes:
+      - ./edge-smoke-route.yml:/etc/traefik/dynamic/edge-smoke-route.yml:ro

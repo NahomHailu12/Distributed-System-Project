@@ -2,16 +2,20 @@
 
 import json
 import os
+import ssl
 import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 from uuid import uuid4
 
 import auth_smoke as lab
 
 RETRY_WINDOW = 5
 PROFILE = lab.PROFILE
+PING = "/__t05/ping"
 
 
 def inside(index, code, data=b"", *args):
@@ -100,6 +104,26 @@ def wait_for_keys(token):
     raise AssertionError("Both edge-auth replicas must verify the user token")
 
 
+def gateway_ping(token, *, cold=False):
+    # Traefik's own backend stays up when all Auth issuers are stopped.
+    correlation = str(uuid4())
+    request = Request(
+        lab.ORIGIN + PING,
+        headers={"Authorization": "Bearer " + token, "X-Correlation-Id": correlation},
+    )
+    try:
+        context = ssl.create_default_context(cafile=str(lab.CERT))
+        with urlopen(request, timeout=10, context=context) as response:
+            assert not cold and response.status == 200 and response.read() == b"OK"
+    except HTTPError as error:
+        if not cold or error.code != 503:
+            raise
+        with error:
+            body = json.load(error)
+            assert body["error"] == "AUTH_UNAVAILABLE"
+            assert body["correlationId"] == error.headers["X-Correlation-Id"] == correlation
+
+
 def verify_gateway():
     for path in (lab.JWKS, lab.DISCOVERY):
         assert lab.request(path)[0] == 200
@@ -107,11 +131,14 @@ def verify_gateway():
         assert lab.request(path)[0] == 404
     count = denied_count()
     assert lab.request(PROFILE)[0] == 401
-    assert denied_count() == count + 1
+    assert lab.request(lab.LOGOUT, {})[0] == 401
+    assert lab.request(PING)[0] == 401
+    assert denied_count() == count + 3
     status, body, _ = lab.request(lab.TOKEN, lab.grant("shipper"))
     assert status == 200
     token = body["accessToken"]
     wait_for_keys(token)
+    gateway_ping(token)
     status, profile, headers = lab.request(
         PROFILE,
         token=token,
@@ -126,6 +153,18 @@ def verify_gateway():
     assert lab.request(PROFILE, token=token)[2]["X-Correlation-Id"]
     status, service, _ = lab.request(lab.TOKEN, lab.grant("matching-service", service=True))
     assert status == 200 and lab.request(PROFILE, token=service["accessToken"])[0] == 401
+    assert lab.request(lab.LOGOUT, {}, token=service["accessToken"])[0] == 401
+    count = denied_count()
+    status, refreshed, _ = lab.request(lab.REFRESH, {"refreshToken": body["refreshToken"]})
+    assert status == 200 and denied_count() == count
+    status, _, _ = lab.request(
+        lab.LOGOUT,
+        {"refreshToken": refreshed["refreshToken"]},
+        token=refreshed["accessToken"],
+        headers={"Idempotency-Key": str(uuid4())},
+    )
+    assert status == 204
+    print("Gateway logout 401/204 and public refresh: PASS")
     start = time.monotonic()
     assert probe(1, path="/degraded/shipments/123") == [503, "DELAYED", "DELAYED"]
     elapsed = time.monotonic() - start
@@ -142,17 +181,23 @@ def verify_outage(token):
     lab.compose("stop", "auth-service")
     try:
         assert not lab.compose("ps", "-q", "auth-service")
+        gateway_ping(fresh)
+        print("Gateway warm outage: 200")
         for index in (1, 2):
             assert probe(index, fresh) == [200, "SHIPPER"]
         lab.compose("restart", "edge-auth")
         wait_for_pair()
         for index in (1, 2):
             assert probe(index, token) == [503, "AUTH_UNAVAILABLE", None]
+        gateway_ping(token, cold=True)
+        print("Gateway cold outage: 503 AUTH_UNAVAILABLE")
     finally:
         lab.compose("start", "auth-service")
     lab.wait_ready()
     wait_for_keys(token)
-    print("Warm and cold Auth outage and recovery: PASS")
+    gateway_ping(token)
+    assert lab.request(PROFILE, token=token)[0] == 200
+    print("Gateway recovery: 200 on protected ping and profile")
 
 
 def verify_failover(token):
@@ -198,7 +243,7 @@ def main():
     os.umask(0o077)
     lab.PROJECT = "freight-t05-" + uuid4().hex[:8]
     lab.COMPOSE[lab.COMPOSE.index("-p") + 1] = lab.PROJECT
-    lab.COMPOSE.extend(["-f", "infra/compose/edge-auth.yml"])
+    lab.COMPOSE.extend(["-f", "infra/compose/edge-auth.yml", "-f", "infra/compose/edge-smoke.yml"])
     lab.run(sys.executable, "scripts/prepare_core.py")
     lab.run(sys.executable, "scripts/prepare_auth.py")
     try:

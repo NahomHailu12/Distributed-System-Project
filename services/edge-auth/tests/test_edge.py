@@ -1,4 +1,5 @@
 import json
+import signal
 import socket
 import threading
 import time
@@ -15,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from freight_edge import registration
 from freight_edge.app import create_app
 from freight_edge.config import Config
+from freight_edge.server import EdgeServer
 from freight_edge.verification import UserVerifier
 from freight_platform.errors import PlatformError
 from freight_platform.jwt import JwksCache
@@ -141,8 +143,11 @@ def test_degraded_tracking_and_private_routes(client):
     assert client.get("/api/v1/users/me").status_code == 404
     assert client.get("/.well-known/jwks.json").status_code == 404
     assert "jwks_age_seconds" in client.get("/metrics").text
-    client.app.state.stopping = True
+    server = EdgeServer(client.app)
+    server.handle_exit(signal.SIGTERM, None)
+    assert server.should_exit
     assert client.get("/ready").status_code == 503
+    assert client.get("/health").status_code == 200
 
 
 @pytest.mark.req("T05")
@@ -184,6 +189,8 @@ def test_rotation_and_bounded_refresh(private):
     assert keys.initialize(attempts=1)
     with pytest.raises(PlatformError, match="Invalid access token"):
         verifier.verify(original)
+    assert len(verifier.entries) == 1
+    assert verifier.verify(rotated) == (USER, "SHIPPER")
 
 
 @pytest.mark.req("T05")

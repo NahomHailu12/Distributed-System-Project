@@ -144,9 +144,20 @@ def test_forward_auth_scope():
         "authResponseHeaders": ["X-User-Id", "X-User-Roles", "X-Correlation-Id"],
     }
     routes = yaml_config(ROOT / "infra/compose/edge-profile-route.yml")["http"]["routers"]
-    assert list(routes) == ["edge-profile"]
-    assert routes["edge-profile"]["rule"] == "Method(`GET`) && Path(`/api/v1/users/me`)"
-    assert routes["edge-profile"]["middlewares"] == ["edge-auth@file"]
+    expected = {
+        "edge-profile": "Method(`GET`) && Path(`/api/v1/users/me`)",
+        "edge-logout": "Method(`POST`) && Path(`/api/v1/auth/logout`)",
+    }
+    assert set(routes) == set(expected)
+    for name, rule in expected.items():
+        assert routes[name]["rule"] == rule
+        assert routes[name]["middlewares"] == ["edge-auth@file"]
+        assert routes[name]["service"] == "auth-service@consulcatalog"
+        assert routes[name]["priority"] == 1000
+    smoke = yaml_config(ROOT / "infra/compose/edge-smoke-route.yml")["http"]["routers"]
+    assert smoke["edge-smoke"]["service"] == "ping@internal"
+    assert smoke["edge-smoke"]["middlewares"] == ["edge-auth@file"]
+    assert "edge-smoke" not in (ROOT / "infra/compose/edge-auth.yml").read_text()
 
 
 @pytest.mark.req("T03")

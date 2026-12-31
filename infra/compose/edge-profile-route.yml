@@ -6,3 +6,9 @@ http:
       entryPoints: [websecure]
       middlewares: [edge-auth@file]
       service: auth-service@consulcatalog
+    edge-logout:
+      rule: Method(`POST`) && Path(`/api/v1/auth/logout`)
+      priority: 1000
+      entryPoints: [websecure]
+      middlewares: [edge-auth@file]
+      service: auth-service@consulcatalog

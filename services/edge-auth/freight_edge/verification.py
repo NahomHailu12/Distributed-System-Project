@@ -51,8 +51,14 @@ class UserVerifier:
                     entry = None
 
         # A JWKS refresh can remove or replace a key. Never hold our lock during I/O.
-        if entry and self.keys.key(kid) is key:
-            return identity
+        if entry:
+            try:
+                if self.keys.key(kid) is key:
+                    return identity
+            except PlatformError:
+                self.evict(digest, entry)
+                raise
+            self.evict(digest, entry)
 
         # Remember the key used by the verifier, even if another thread refreshes
         # the JWKS between verification and the cache write.
@@ -77,3 +83,9 @@ class UserVerifier:
             if len(self.entries) > self.capacity:
                 self.entries.popitem(last=False)
         return identity
+
+    def evict(self, digest, entry):
+        # A concurrent verification may already have replaced this entry.
+        with self.lock:
+            if self.entries.get(digest) is entry:
+                del self.entries[digest]
