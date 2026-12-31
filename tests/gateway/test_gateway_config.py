@@ -18,14 +18,15 @@ def test_router_scope():
         router["priority"] for name, router in routers.items() if name != "internal"
     )
     for name, router in routers.items():
-        chain = router["middlewares"]
+        assert router["middlewares"][0] == "deadline"
+        chain = router["middlewares"][1:]
         assert router["entryPoints"] == ["websecure"]
         if name in {"internal", "unknown"}:
             assert chain == ["not-found"]
         elif name in {"token", "refresh", "discovery"}:
             assert chain[:2] == ["public-headers", "correlation"]
         else:
-            assert chain[0] == "edge-auth"
+            assert chain[:2] == ["gateway-errors", "verify-user"]
             assert "per-user" in chain
         is_read = router["rule"].startswith("Method(`GET`)") and name != "tracking-offline"
         assert ("retry-get" in chain) == is_read

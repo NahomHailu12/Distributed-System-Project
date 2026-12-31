@@ -30,6 +30,7 @@ sys.path.insert(0, str(ROOT / "libs/platform"))
 sys.path.insert(0, str(ROOT / "services/edge-auth"))
 from freight_edge.app import create_app  # noqa: E402
 from freight_edge.config import Config  # noqa: E402
+from freight_edge.registration import make_registrar  # noqa: E402
 from freight_platform.consul import ConsulClient  # noqa: E402
 from freight_platform.jwt import JwksCache  # noqa: E402
 
@@ -78,10 +79,12 @@ class Backend(BaseHTTPRequestHandler):
         if self.path == "/ready":
             status = 200
         else:
-            server.calls[self.path] += 1
+            server.calls[self.command, self.path] += 1
             status = server.status.get(self.path, 200)
             if self.path.endswith("/slow"):
                 time.sleep(2)
+            elif self.path.endswith("/budget"):
+                time.sleep(0.65)
         self.rfile.read(int(self.headers.get("Content-Length", 0)))
         body = json.dumps(
             {
@@ -100,7 +103,7 @@ class Backend(BaseHTTPRequestHandler):
         with suppress(ConnectionError):
             self.wfile.write(body)
 
-    do_POST = do_PUT = do_DELETE = do_GET
+    do_POST = do_PUT = do_PATCH = do_DELETE = do_GET
 
 
 @contextmanager
@@ -188,10 +191,13 @@ class Gateway:
         )
         self.resume_edge = threading.Event()
         self.resume_edge.set()
+        self.verify_delay = 0
 
         async def edge(scope, receive, send):
             if scope.get("path") == "/verify" and not self.resume_edge.is_set():
                 await asyncio.to_thread(self.resume_edge.wait, 5)
+            if scope.get("path") == "/verify" and self.verify_delay:
+                await asyncio.sleep(self.verify_delay)
             await app(scope, receive, send)
 
         edge_port = port()
@@ -204,11 +210,19 @@ class Gateway:
         stack.callback(setattr, server, "should_exit", True)
         wait_for(lambda: server.started)
         self.edge_url = f"http://{HOST}:{edge_port}"
+        with pytest.MonkeyPatch.context() as env:
+            env.setenv("FREIGHT_GATEWAY_ROUTES", "1")
+            registrar = make_registrar(Config("http://localhost/.well-known/jwks.json", origin))
+        entry = registrar._services[0]
+        entry.update(Address=HOST, Port=edge_port)
+        entry["Check"]["HTTP"] = self.edge_url + "/ready"
+        self.consul.register(entry)
         return self.edge_url
 
     def start_gateway(self, stack, edge, consul_port):
         directory = self.directory
         dynamic = self.dynamic
+        shutil.copytree(ROOT / "infra/gateway/plugins-local", directory / "plugins-local")
         dynamic.mkdir()
         cert = directory / "cert.pem"
         key = directory / "key.pem"
@@ -239,8 +253,10 @@ class Gateway:
         )
         files = {source.name: source for source in (ROOT / "infra/gateway").glob("*.yml")}
         files["gateway-routes.yml"] = ROOT / "infra/compose/gateway-routes.yml"
+        verifier = f"{HOST}:{port()}"
         for source in files.values():
             text = source.read_text().replace("http://edge-auth:8000", edge)
+            text = text.replace("127.0.0.1:8181", verifier)
             text = text.replace("/run/secrets/gateway_cert", cert.as_posix())
             text = text.replace("/run/secrets/gateway_key", key.as_posix())
             (dynamic / source.name).write_text(text)
@@ -253,6 +269,7 @@ class Gateway:
             if arg.startswith("--entrypoints.web.") or arg.startswith("--ping"):
                 continue
             arg = arg.replace("address=:443", f"address={HOST}:{https_port}")
+            arg = arg.replace("127.0.0.1:8181", verifier)
             arg = arg.replace("consul:8500", f"{HOST}:{consul_port}")
             args.append(arg.replace("/etc/traefik/dynamic", str(dynamic)))
         self.traefik = stack.enter_context(process(args, directory))
@@ -267,9 +284,26 @@ class Gateway:
 
         def gateway_ready():
             assert self.traefik.poll() is None, (directory / "traefik.log").read_text()[-1500:]
-            return self.client.get("/.well-known/jwks.json").status_code == 200
+            if self.client.get("/.well-known/jwks.json").status_code != 200:
+                return False
+            for path, expected in (
+                ("users/me", "auth"),
+                ("loads", "matching"),
+                ("shipments/1", "shipment-event"),
+                ("escrow", "escrow"),
+            ):
+                response = self.request("/api/v1/" + path)
+                if (
+                    response.status_code != 200
+                    or response.json()["service"] != expected + "-service"
+                ):
+                    return False
+            return True
 
-        wait_for(gateway_ready)
+        try:
+            wait_for(gateway_ready)
+        except pytest.fail.Exception:
+            pytest.fail((directory / "traefik.log").read_text()[-1600:])
 
     def token(self, user=None, audience="freight-api"):
         now = int(time.time())
@@ -295,9 +329,22 @@ class Gateway:
         return (client or self.client).request(method, path, headers=headers)
 
 
-@pytest.fixture(scope="module")
-def gateway():
+@contextmanager
+def live_gateway():
     if not os.getenv("TRAEFIK_BIN") or not os.getenv("CONSUL_BIN"):
         pytest.skip("Requires TRAEFIK_BIN and CONSUL_BIN for live T12 checks")
     with TemporaryDirectory(prefix="freight-t12-") as directory, ExitStack() as stack:
         yield Gateway(stack, Path(directory))
+
+
+@pytest.fixture(scope="module")
+def gateway():
+    with live_gateway() as instance:
+        yield instance
+
+
+@pytest.fixture
+def isolated_gateway():
+    # Traefik keeps breaker state per router. Fault tests need a fresh instance.
+    with live_gateway() as instance:
+        yield instance

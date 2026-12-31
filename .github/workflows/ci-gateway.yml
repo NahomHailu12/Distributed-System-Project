@@ -8,6 +8,10 @@ on:
       - 'services/edge-auth/**'
       - 'libs/platform/**'
       - 'tests/gateway/**'
+      - 'scripts/gateway_smoke.py'
+      - 'scripts/auth*.py'
+      - 'scripts/edge_smoke.py'
+      - 'scripts/prepare*.py'
       - '.github/workflows/ci-gateway.yml'
   push:
     branches: [main, gateway, feat/T12-gateway]
@@ -50,3 +54,14 @@ jobs:
           TRAEFIK_BIN: ${{ runner.temp }}/traefik
           CONSUL_BIN: ${{ runner.temp }}/consul
         run: python -m pytest -q -s --strict-markers tests/gateway
+
+  cold-grants:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r services/auth/requirements.txt
+      - run: python -u scripts/gateway_smoke.py

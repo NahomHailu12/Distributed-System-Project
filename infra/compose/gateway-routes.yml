@@ -5,7 +5,7 @@ http:
       priority: 3000
       entryPoints: &https [websecure]
       service: noop@internal
-      middlewares: &missing [not-found]
+      middlewares: &missing [deadline, not-found]
     unknown:
       rule: PathPrefix(`/`)
       priority: 1
@@ -17,25 +17,25 @@ http:
       priority: 2000
       entryPoints: *https
       service: auth-service@consulcatalog
-      middlewares: [public-headers, correlation, gateway-errors, token-limit, breaker]
+      middlewares: [deadline, public-headers, correlation, gateway-errors, token-limit, breaker]
     refresh:
       rule: Method(`POST`) && Path(`/api/v1/auth/refresh`)
       priority: 2000
       entryPoints: *https
       service: auth-service@consulcatalog
-      middlewares: [public-headers, correlation, gateway-errors, breaker]
+      middlewares: [deadline, public-headers, correlation, gateway-errors, breaker]
     discovery:
       rule: Method(`GET`) && (Path(`/.well-known/jwks.json`) || Path(`/.well-known/openid-configuration`))
       priority: 2000
       entryPoints: *https
       service: auth-service@consulcatalog
-      middlewares: [public-headers, correlation, gateway-errors, breaker, retry-get]
+      middlewares: [deadline, public-headers, correlation, gateway-errors, breaker, retry-get]
     award:
       rule: Method(`POST`) && PathRegexp(`^/api/v1/loads/[^/]+/award$`)
       priority: 2000
       entryPoints: *https
       service: matching-service@consulcatalog
-      middlewares: &sensitive [edge-auth, gateway-errors, per-user, sensitive-limit, breaker]
+      middlewares: &sensitive [deadline, gateway-errors, verify-user, per-user, sensitive-limit, breaker]
     holds:
       rule: Method(`POST`) && Path(`/api/v1/escrow/holds`)
       priority: 2000
@@ -59,25 +59,25 @@ http:
       priority: 2000
       entryPoints: *https
       service: shipment-event-service@consulcatalog
-      middlewares: [edge-auth, gateway-errors, per-user, tracking-errors, breaker, retry-get]
+      middlewares: [deadline, gateway-errors, verify-user, per-user, tracking-errors, breaker, retry-get]
     tracking-offline:
       rule: *tracking
       priority: 1500
       entryPoints: *https
       service: gateway-errors
-      middlewares: [edge-auth, gateway-errors, per-user, degraded-path]
+      middlewares: [deadline, gateway-errors, verify-user, per-user, degraded-path]
     auth-get:
       rule: Method(`GET`) && PathRegexp(`^/api/v1/(auth|users|audit/auth)(/|$)`)
       priority: 1000
       entryPoints: *https
       service: auth-service@consulcatalog
-      middlewares: &reads [edge-auth, gateway-errors, per-user, breaker, retry-get]
+      middlewares: &reads [deadline, gateway-errors, verify-user, per-user, breaker, retry-get]
     auth-other:
       rule: "!Method(`GET`) && PathRegexp(`^/api/v1/(auth|users|audit/auth)(/|$)`)"
       priority: 1000
       entryPoints: *https
       service: auth-service@consulcatalog
-      middlewares: &writes [edge-auth, gateway-errors, per-user, breaker]
+      middlewares: &writes [deadline, gateway-errors, verify-user, per-user, breaker]
     matching-get:
       rule: Method(`GET`) && PathRegexp(`^/api/v1/(loads|bids|audit/matching)(/|$)`)
       priority: 1000
@@ -119,7 +119,22 @@ http:
       loadBalancer:
         servers:
           - url: http://edge-auth:8000
+  serversTransports:
+    verify:
+      forwardingTimeouts:
+        dialTimeout: 200ms
+        responseHeaderTimeout: 350ms
   middlewares:
+    verify-user:
+      forwardAuth:
+        address: http://127.0.0.1:8181/verify
+        trustForwardHeader: false
+        authRequestHeaders: [Authorization, X-Correlation-Id]
+        authResponseHeaders: [X-User-Id, X-User-Roles, X-Correlation-Id]
+    deadline:
+      plugin:
+        deadline:
+          milliseconds: 800
     not-found:
       forwardAuth:
         address: http://edge-auth:8000/gateway/error/404

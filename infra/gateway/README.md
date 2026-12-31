@@ -30,12 +30,17 @@ opens when the recent 5xx fraction exceeds 50%. The pinned Traefik build
 rejects `RequestThreshold()`, so a single failure can open a quiet router.
 
 Only GET uses the retry middleware, with two total attempts for 502/503
-and eligible network errors. Traefik waits up to 800 ms for upstream
-response headers per attempt. This is separate from ForwardAuth's 30-second
-HTTP client timeout. The gateway uses Docker DNS for Edge Auth, so a hung
-replica can still receive requests. A stalled verification can exceed 800 ms
-without reaching the backend. A health-aware proxy would be needed to select
-only passing Edge Auth replicas.
+and eligible network errors. The local Traefik deadline middleware shares
+800 ms across verification, retry delays and upstream calls. It cancels
+the request context and returns a correlated 504 if the deadline expires
+before response headers are committed. The middleware runs from the
+read-only `/plugins-local` mount.
+
+T12 ForwardAuth uses a private listener on `127.0.0.1:8181` inside Traefik.
+It selects passing Edge Auth replicas from Consul and limits verification
+response headers to 350 ms. A stalled verification fails closed before the
+backend is called. A passing readiness probe can still miss a stalled
+request. The T05 overlay continues to use Docker DNS.
 
 S2 uses an error handler for transport failures and an authenticated
 lower-priority fallback for when Consul removes the last shipment replica.
@@ -69,3 +74,12 @@ shipment outages. Without the binaries, pytest runs the configuration
 checks and skips the live cases. The gateway CI job installs both binaries
 and verifies their release checksums. The full Flow A demonstration requires
 the actual domain services and the demo script.
+
+For real Auth grants on a trusted Linux host, install the Auth requirements
+and run `python -u scripts/gateway_smoke.py`. This starts a fresh Compose
+project and measures both grants without retrying failed requests. The
+runner enables `FREIGHT_AUTH_TIMINGS` to record worker startup, credential
+verification, signing-key lookup and signing in milliseconds. It prints
+only stage names, worker IDs and durations. It stops the project and retains
+its volumes. The gateway workflow runs this check separately from the stub
+suite.
