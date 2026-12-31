@@ -252,7 +252,6 @@ def test_m2_pagination_status_filter_and_cache_isolation(api_client, monkeypatch
     from django.conf import settings
     from freight_matching import cache as cache_mod
     from freight_matching.models import Load
-
     from tests.test_cache import FakeRedis
 
     client, mint = api_client
