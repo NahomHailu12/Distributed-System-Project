@@ -1,0 +1,60 @@
+name: T06 Matching
+on:
+  pull_request:
+    paths:
+      - 'services/matching/**'
+      - 'libs/platform/**'
+      - 'infra/compose/*.yml'
+      - 'infra/config/base.env'
+      - '.github/workflows/ci-matching.yml'
+  push:
+    branches: [main, feat/T06-matching]
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r services/matching/requirements.txt pytest==8.4.2 ruff==0.8.4
+      - run: ruff check services/matching
+      - run: ruff format --check services/matching
+      - run: python -m pytest -q services/matching/tests/test_unit.py services/matching/tests/test_cache.py
+
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: matching_db
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d matching_db"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 127.0.0.1:6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      FREIGHT_TEST_POSTGRES_DSN: postgresql://postgres@127.0.0.1:5432/matching_db
+      FREIGHT_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r services/matching/requirements.txt pytest==8.4.2 coverage==7.18.1
+      - run: python -m coverage run --source=services/matching/freight_matching -m pytest -q -rs services/matching/tests
+      - run: python -m coverage report --show-missing --fail-under=40

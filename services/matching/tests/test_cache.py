@@ -146,6 +146,99 @@ def test_cache_stampede_fifty_parallel_misses_rebuild_once():
 
 
 @pytest.mark.req("FR-02")
+def test_cache_rechecks_after_lock_acquire_prevents_double_rebuild():
+    """Caller 2 misses before Caller 1 populates, then acquires lock after release."""
+
+    class PostReleaseRaceRedis(FakeRedis):
+        def __init__(self):
+            super().__init__()
+            self.both_missed = threading.Barrier(2)
+            self.first_released = threading.Event()
+            self.seen_initial_miss = set()
+            self.nx_order = []
+
+        def get(self, key):
+            val = super().get(key)
+            name = threading.current_thread().name
+            if key.startswith("loads:open:") and not key.startswith("loads:open:gen"):
+                with self._lock:
+                    should_wait = (
+                        val is None and name in ("T1", "T2") and name not in self.seen_initial_miss
+                    )
+                    if should_wait:
+                        self.seen_initial_miss.add(name)
+                if should_wait:
+                    self.both_missed.wait(timeout=2)
+            return val
+
+        def set(self, key, value, *, nx=False, ex=None, px=None):
+            if nx:
+                with self._lock:
+                    self.nx_order.append(threading.current_thread().name)
+                    is_second = len(self.nx_order) == 2
+                if is_second:
+                    assert self.first_released.wait(timeout=2)
+            return super().set(key, value, nx=nx, ex=ex, px=px)
+
+        def eval(self, script, numkeys, key, token):
+            res = super().eval(script, numkeys, key, token)
+            self.first_released.set()
+            return res
+
+    redis = PostReleaseRaceRedis()
+    cache = OpenLoadsCache(client=redis, enabled=True, ttl_seconds=5)
+    lock = threading.Lock()
+    rebuilds = [0]
+    results = {}
+
+    def loader():
+        with lock:
+            rebuilds[0] += 1
+            n = rebuilds[0]
+        return {"items": [{"build": n}], "nextCursor": None}
+
+    def run():
+        name = threading.current_thread().name
+        results[name] = cache.get_or_build(limit=20, cursor=None, loader=loader)
+
+    t1 = threading.Thread(name="T1", target=run)
+    t2 = threading.Thread(name="T2", target=run)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+    assert not t1.is_alive() and not t2.is_alive()
+    assert rebuilds[0] == 1
+    assert results["T1"] == results["T2"] == {"items": [{"build": 1}], "nextCursor": None}
+    assert redis.get("loads:open:lock:0:20:first") is None
+
+
+@pytest.mark.req("FR-02")
+def test_cache_waiter_falls_back_to_db_after_wait_timeout():
+    redis = FakeRedis()
+    cache = OpenLoadsCache(
+        client=redis,
+        enabled=True,
+        ttl_seconds=5,
+        wait_timeout_s=0.05,
+        poll_interval_s=0.01,
+    )
+    redis.set("loads:open:lock:0:20:first", "other-holder", px=2000)
+    calls = [0]
+
+    def loader():
+        calls[0] += 1
+        return {"items": [{"source": "fallback"}], "nextCursor": None}
+
+    start = time.monotonic()
+    result = cache.get_or_build(limit=20, cursor=None, loader=loader)
+    elapsed = time.monotonic() - start
+    assert result == {"items": [{"source": "fallback"}], "nextCursor": None}
+    assert calls[0] == 1
+    assert 0.04 <= elapsed < 0.5
+
+
+@pytest.mark.req("FR-02")
 @pytest.mark.parametrize("fail_op", ["get", "set", "incr"])
 def test_cache_redis_failure_falls_back_gracefully(fail_op):
     redis = FakeRedis(fail_on={fail_op})

@@ -433,3 +433,92 @@ def test_m5_idempotency_broker_audit_and_m6_m7_role_denials(api_client):
         assert client.get(f"/api/v1/bids/{bid_id}", **auth).status_code == 403
     _, other_broker = mint("BROKER")
     assert client.get(f"/api/v1/bids/{bid_id}", **other_broker).status_code == 403
+
+
+@pytest.mark.req("FR-04")
+def test_m7_role_and_ownership_with_matching_user_ids(api_client):
+    """Unauthorized roles must never bypass M7 even when their sub matches bid.bidder_id."""
+    client, mint = api_client
+    _, shipper = mint("SHIPPER")
+    _, other_shipper = mint("SHIPPER")
+    owner_id, owner = mint("TRUCK_OWNER")
+    _, other_owner = mint("TRUCK_OWNER")
+    broker_id, broker = mint("BROKER")
+    _, other_broker = mint("BROKER")
+    delegated_owner = str(uuid4())
+
+    load = _post(
+        client,
+        LOADS,
+        {
+            "origin": "Dire Dawa",
+            "destination": "Djibouti",
+            "weightKg": 400,
+            "priceMinMinor": 20_000,
+            "priceMaxMinor": 80_000,
+        },
+        shipper,
+        key=f"m7l-{uuid4().hex[:10]}",
+    ).json()
+    bids_url = f"{LOADS}/{load['id']}/bids"
+
+    owner_bid = _post(
+        client, bids_url, {"amountMinor": 30_000}, owner, key=f"m7o-{uuid4().hex[:10]}"
+    ).json()
+    broker_bid = _post(
+        client,
+        bids_url,
+        {"amountMinor": 35_000, "onBehalfOfTruckOwnerId": delegated_owner},
+        broker,
+        key=f"m7b-{uuid4().hex[:10]}",
+    ).json()
+    owner_bid_url = f"/api/v1/bids/{owner_bid['id']}"
+    broker_bid_url = f"/api/v1/bids/{broker_bid['id']}"
+
+    # Authorized reads.
+    assert client.get(owner_bid_url, **owner).status_code == 200
+    assert client.get(broker_bid_url, **broker).status_code == 200
+    assert client.get(owner_bid_url, **shipper).status_code == 200
+    assert client.get(broker_bid_url, **shipper).status_code == 200
+
+    # Other bidders and non-owning shipper denied.
+    assert client.get(owner_bid_url, **other_owner).status_code == 403
+    assert client.get(owner_bid_url, **other_broker).status_code == 403
+    assert client.get(broker_bid_url, **other_broker).status_code == 403
+    assert client.get(owner_bid_url, **other_shipper).status_code == 403
+
+    # Unauthorized roles carrying the EXACT bidder UUID must still receive 403.
+    for role in ("ADMIN", "CUSTOMS_AGENT", "FINANCE_OFFICER", "SHIPPER"):
+        _, spoof_role_owner = mint(role, user_id=owner_id)
+        _, spoof_role_broker = mint(role, user_id=broker_id)
+        assert client.get(owner_bid_url, **spoof_role_owner).status_code == 403
+        assert client.get(broker_bid_url, **spoof_role_broker).status_code == 403
+
+    # Non-existent bid returns 404 for allowed roles, 403 for forbidden roles.
+    assert client.get(f"/api/v1/bids/{uuid4()}", **owner).status_code == 404
+    assert client.get(f"/api/v1/bids/{uuid4()}", **mint("ADMIN")[1]).status_code == 403
+
+
+@pytest.mark.req("FR-02", "FR-04")
+def test_malformed_uuids_and_unknown_routes_return_json_errors(api_client):
+    from django.test import override_settings
+
+    client, mint = api_client
+    _, owner = mint("TRUCK_OWNER")
+    correlation = f"corr-{uuid4().hex[:12]}"
+
+    with override_settings(DEBUG=False):
+        for path in (
+            f"{LOADS}/not-a-uuid",
+            "/api/v1/bids/bad-id",
+            "/api/v1/does-not-exist",
+        ):
+            res = client.get(path, HTTP_X_CORRELATION_ID=correlation, **owner)
+            assert res.status_code == 404
+            assert res["Content-Type"].startswith("application/json")
+            assert res["X-Correlation-Id"] == correlation
+            body = res.json()
+            assert set(body) == {"timestamp", "status", "error", "correlationId", "message"}
+            assert body["status"] == 404
+            assert body["error"] == "NOT_FOUND"
+            assert body["correlationId"] == correlation

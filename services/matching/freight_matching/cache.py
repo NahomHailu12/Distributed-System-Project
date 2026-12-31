@@ -132,6 +132,12 @@ class OpenLoadsCache:
 
         if acquired:
             try:
+                try:
+                    cached = self._read_cached(cache_key)
+                    if cached is not None:
+                        return cached
+                except (*errors, ValueError, TypeError):
+                    logger.warning("Redis unavailable on M2 cache recheck; falling back to DB")
                 result = loader()
                 try:
                     self._client.set(cache_key, json.dumps(result), ex=self._ttl_seconds)

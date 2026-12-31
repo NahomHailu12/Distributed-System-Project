@@ -193,13 +193,18 @@ class BidListCreate(MatchingView):
 
 class BidDetail(MatchingView):
     def get(self, request, bid_id):
-        bid = Bid.objects.select_related("load").filter(pk=bid_id).first()
+        role = request.user.role
+        _require_role(request.user, BID_CREATE_ROLES | {"SHIPPER"})
+        if role == "SHIPPER":
+            queryset = Bid.objects.filter(pk=bid_id, load__shipper_id=request.user.pk)
+        else:
+            # Row-level filter in SQL, never in Python after fetching (LLD §5.3).
+            queryset = Bid.objects.filter(pk=bid_id, bidder_id=request.user.pk)
+        bid = queryset.first()
         if bid is None:
+            if Bid.objects.filter(pk=bid_id).exists():
+                raise PlatformError("PERMISSION_DENIED", "Permission denied", 403)
             raise PlatformError("NOT_FOUND", "Bid not found", 404)
-        is_bidder = bid.bidder_id == request.user.pk
-        is_shipper_owner = request.user.role == "SHIPPER" and bid.load.shipper_id == request.user.pk
-        if not (is_bidder or is_shipper_owner):
-            raise PlatformError("PERMISSION_DENIED", "Permission denied", 403)
         return Response(serialize_bid(bid), status=200)
 
 
