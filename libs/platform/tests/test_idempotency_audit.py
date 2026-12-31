@@ -165,9 +165,17 @@ def pg():
                     actor_id uuid NOT NULL, key text NOT NULL,
                     request_method text, request_path text, request_sha text NOT NULL,
                     status_code integer, response jsonb,
+                    resource_id text,
                     created_at timestamptz NOT NULL DEFAULT now(),
                     PRIMARY KEY (actor_id, key)
                 );
+                CREATE TABLE outbox (
+                    id bigserial PRIMARY KEY, event_id uuid NOT NULL UNIQUE,
+                    exchange text NOT NULL, routing_key text NOT NULL,
+                    payload jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
+                    sent_at timestamptz, attempts integer NOT NULL DEFAULT 0
+                );
+                CREATE INDEX outbox_pending_idx ON outbox (id) WHERE sent_at IS NULL;
                 CREATE TABLE audit_log (
                     id bigserial PRIMARY KEY, occurred_at timestamptz NOT NULL,
                     actor_id uuid, actor_role text, action text NOT NULL,
@@ -795,7 +803,7 @@ def test_replay_runs_outside_lookup_transaction_and_handles_commit_failure(clean
     from freight_platform.idempotency import execute_idempotent
 
     request = make_request()
-    request._platform_audit_spec = ("LOAD_CREATE", "load", None)
+    request._request._platform_audit_spec = ("LOAD_CREATE", "load", None)
     request._platform_audit_resource = str(RESOURCE)
     first = execute_idempotent(
         request, lambda: effect(request, clean_pg), using=clean_pg, authorize=lambda _: True
@@ -834,8 +842,8 @@ def test_replay_runs_outside_lookup_transaction_and_handles_commit_failure(clean
     )
 
     replay_req = make_request()
-    replay_req._platform_audit_spec = ("LOAD_CREATE", "load", None)
-    replay_req.correlation_id = "corr-commit-fail"
+    replay_req._request._platform_audit_spec = ("LOAD_CREATE", "load", None)
+    replay_req._request.correlation_id = "corr-commit-fail"
     failed = execute_idempotent(
         replay_req,
         lambda: pytest.fail("must not re-execute"),
@@ -855,8 +863,8 @@ def test_replay_runs_outside_lookup_transaction_and_handles_commit_failure(clean
 
     commit_fail[0] = False
     retry_req = make_request()
-    retry_req._platform_audit_spec = ("LOAD_CREATE", "load", None)
-    retry_req.correlation_id = "corr-commit-ok"
+    retry_req._request._platform_audit_spec = ("LOAD_CREATE", "load", None)
+    retry_req._request.correlation_id = "corr-commit-ok"
     retried = execute_idempotent(
         retry_req,
         lambda: pytest.fail("must not re-execute"),
@@ -871,7 +879,10 @@ def test_replay_runs_outside_lookup_transaction_and_handles_commit_failure(clean
             "SELECT outcome, http_status, correlation_id, resource_id FROM audit_log ORDER BY id"
         )
         rows = cursor.fetchall()
-    assert rows == [("REPLAY", 201, "corr-commit-ok", str(RESOURCE))]
+    assert rows == [
+        ("SUCCESS", 201, "test-correlation", str(RESOURCE)),
+        ("REPLAY", 201, "corr-commit-ok", str(RESOURCE)),
+    ]
 
 
 def test_missing_idempotency_key_and_unmatched_post_audit_rules(audit_client, clean_pg):
