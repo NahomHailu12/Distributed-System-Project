@@ -1,6 +1,7 @@
 """PostgreSQL-backed idempotency for JSON mutations (LLD 2.5 and 3)."""
 
 import json
+import logging
 from collections.abc import Callable
 from functools import wraps
 from hashlib import sha256
@@ -9,9 +10,11 @@ from django.core.exceptions import PermissionDenied
 from django.db import connections, transaction
 from django.http import Http404
 
-from freight_platform.audit import actor_identity
+from freight_platform.audit import _request, _resource_id, actor_identity, audit_replay
 from freight_platform.correlation import get_correlation_id
 from freight_platform.errors import PlatformError
+
+_logger = logging.getLogger("freight_platform.idempotency")
 
 
 def request_body_digest(body) -> str:
@@ -57,6 +60,7 @@ def execute_idempotent(request, operation: Callable, *, using: str = "default", 
 
     path = request.path
     method = request.method
+    replay = None
     with transaction.atomic(using=using):
         if authorize is not None and authorize(request) is False:
             return _error(request, "PERMISSION_DENIED", "Permission denied", 403)
@@ -74,14 +78,25 @@ def execute_idempotent(request, operation: Callable, *, using: str = "default", 
                 if cursor.fetchone() is not None:
                     break
                 cursor.execute(
-                    "SELECT request_sha, request_method, request_path, status_code, response "
-                    "FROM idempotency_keys WHERE actor_id = %s AND key = %s",
+                    "SELECT request_sha, request_method, request_path, status_code, response, "
+                    "resource_id FROM idempotency_keys WHERE actor_id = %s AND key = %s",
                     [str(actor_id), key],
                 )
                 row = cursor.fetchone()
                 if row is None:
                     continue
-                stored_sha, stored_method, stored_path, status, body = row
+                if len(row) == 5:
+                    stored_sha, stored_method, stored_path, status, body = row
+                    stored_resource_id = None
+                else:
+                    (
+                        stored_sha,
+                        stored_method,
+                        stored_path,
+                        status,
+                        body,
+                        stored_resource_id,
+                    ) = row
                 if (stored_sha, stored_method, stored_path) != (digest, method, path):
                     return _error(
                         request,
@@ -101,45 +116,80 @@ def execute_idempotent(request, operation: Callable, *, using: str = "default", 
                 # Django's PostgreSQL backend may return JSONB as text.
                 if isinstance(body, str):
                     body = json.loads(body)
-                if status >= 400 and isinstance(body, dict) and "correlationId" in body:
-                    correlation_id = get_correlation_id()
-                    if correlation_id is not None:
-                        body = {**body, "correlationId": correlation_id}
-                return Response(body, status=status)
+                if stored_resource_id is None and isinstance(body, dict):
+                    stored_resource_id = _resource_id(body.get("id"))
+                replay = (status, body, stored_resource_id)
+                break
             else:
                 raise RuntimeError("Idempotency record changed concurrently")
 
-        # A failed operation must not leave partial business writes behind.
+        if replay is None:
+            # A failed operation must not leave partial business writes behind.
+            try:
+                with transaction.atomic(using=using):
+                    response = operation()
+                    if not isinstance(response, Response):
+                        raise TypeError("Idempotent operations must return a DRF Response")
+                    if response.status_code >= 400:
+                        transaction.set_rollback(True, using=using)
+            except PlatformError as error:
+                # PR 1 business errors must be replayable after rolling back writes.
+                response = Response(error.as_dict(), status=error.status_code)
+            except (APIException, Http404, PermissionDenied) as error:
+                from freight_platform.errors import drf_exception_handler
+
+                # DRF's handler may mark ATOMIC_REQUESTS transactions for rollback.
+                # Confine that flag to a savepoint so the replay record can be saved.
+                with transaction.atomic(using=using):
+                    response = drf_exception_handler(error, {})
+            if response.status_code >= 500:
+                # A transient server failure can be retried with the same key.
+                transaction.set_rollback(True, using=using)
+                return response
+            encoded = JSONRenderer().render(response.data)
+            body = json.loads(encoded) if encoded else None
+            raw = _request(request)
+            saved_resource_id = getattr(raw, "_platform_audit_resource", None)
+            if saved_resource_id is None and isinstance(body, dict):
+                saved_resource_id = _resource_id(body.get("id"))
+            with connections[using].cursor() as cursor:
+                cursor.execute(
+                    "UPDATE idempotency_keys "
+                    "SET status_code = %s, response = %s::jsonb, resource_id = %s "
+                    "WHERE actor_id = %s AND key = %s",
+                    [
+                        response.status_code,
+                        json.dumps(body),
+                        str(saved_resource_id) if saved_resource_id else None,
+                        str(actor_id),
+                        key,
+                    ],
+                )
+            return response
+
+    # Run the REPLAY audit in its own top-level transaction after the lookup
+    # transaction has exited so both insert and commit failures return 503.
+    status, body, stored_resource_id = replay
+    raw = _request(request)
+    spec = getattr(raw, "_platform_audit_spec", None)
+    if spec is not None:
         try:
             with transaction.atomic(using=using):
-                response = operation()
-                if not isinstance(response, Response):
-                    raise TypeError("Idempotent operations must return a DRF Response")
-                if response.status_code >= 400:
-                    transaction.set_rollback(True, using=using)
-        except PlatformError as error:
-            # PR 1 business errors must be replayable after rolling back writes.
-            response = Response(error.as_dict(), status=error.status_code)
-        except (APIException, Http404, PermissionDenied) as error:
-            from freight_platform.errors import drf_exception_handler
-
-            # DRF's handler may mark ATOMIC_REQUESTS transactions for rollback.
-            # Confine that flag to a savepoint so the replay record can be saved.
-            with transaction.atomic(using=using):
-                response = drf_exception_handler(error, {})
-        if response.status_code >= 500:
-            # A transient server failure can be retried with the same key.
-            transaction.set_rollback(True, using=using)
-            return response
-        encoded = JSONRenderer().render(response.data)
-        body = json.loads(encoded) if encoded else None
-        with connections[using].cursor() as cursor:
-            cursor.execute(
-                "UPDATE idempotency_keys SET status_code = %s, response = %s::jsonb "
-                "WHERE actor_id = %s AND key = %s",
-                [response.status_code, json.dumps(body), str(actor_id), key],
+                audit_replay(request, status, stored_resource_id, using=using, spec=spec)
+        except Exception:
+            if getattr(raw, "_platform_audit_resource", None) is None and stored_resource_id:
+                raw._platform_audit_resource = _resource_id(stored_resource_id)
+            correlation = get_correlation_id() or getattr(raw, "correlation_id", None)
+            _logger.error(
+                "Replay audit write failed",
+                extra={"correlation_id": correlation, "status": status},
             )
-        return response
+            return _error(request, "AUDIT_UNAVAILABLE", "Audit logging unavailable", 503)
+    if status >= 400 and isinstance(body, dict) and "correlationId" in body:
+        correlation_id = get_correlation_id()
+        if correlation_id is not None:
+            body = {**body, "correlationId": correlation_id}
+    return Response(body, status=status)
 
 
 def idempotent(view=None, *, using: str = "default", authorize=None):
