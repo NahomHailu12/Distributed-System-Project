@@ -76,7 +76,7 @@ def main():
         subprocess.run([*compose, "pull", "--quiet", "--ignore-buildable"], check=True)
         pull = time.monotonic() - start
         print(f"Image pull {pull:.2f}s", flush=True)
-    subprocess.run([*compose, "build", "stub"], check=True)
+    subprocess.run([*compose, "build", "stub", "edge-auth"], check=True)
     start = time.monotonic()
     try:
         subprocess.run(

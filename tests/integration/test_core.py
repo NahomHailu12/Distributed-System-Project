@@ -52,10 +52,13 @@ def test_core_profile():
         assert db["secrets"][0]["source"] == f"{name}_password"
         job = services[f"{name}-migrate"]
         assert job["depends_on"][f"{name}-db"]["condition"] == "service_healthy"
-        consumer = "edge-auth" if name == "auth" else "stub"
-        assert services[consumer]["depends_on"][f"{name}-migrate"]["condition"] == (
-            "service_completed_successfully"
-        )
+        if name != "auth":
+            assert services["stub"]["depends_on"][f"{name}-migrate"]["condition"] == (
+                "service_completed_successfully"
+            )
+    edge = services["edge-auth"]
+    assert edge["scale"] == 2
+    assert not edge.get("depends_on") and not edge.get("secrets")
     assert services["stub"]["environment"]["FREIGHT_ENV"] == "lab"
     assert "prometheus" not in services
     assert services["stub"]["scale"] == 3
@@ -128,9 +131,13 @@ for service in internal:
         assert err.code == 401
     else:
         raise AssertionError("internal listener must reject unauthenticated requests")
-with urlopen("http://edge-auth:8000/verify", timeout=3) as response:
-    assert response.headers["X-User-Roles"] == "SHIPPER"
-    assert response.headers["X-Correlation-Id"]
+try:
+    urlopen("http://edge-auth:8000/verify", timeout=3)
+except HTTPError as error:
+    assert error.code == 401 and json.load(error)["error"] == "INVALID_TOKEN"
+    assert "X-User-Roles" not in error.headers and error.headers["X-Correlation-Id"]
+else:
+    raise AssertionError("edge-auth accepted an unauthenticated request")
 print(json.dumps([passing("stub"), internal]))
 """)
     public, internal = registrations

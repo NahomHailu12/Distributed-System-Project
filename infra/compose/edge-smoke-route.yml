@@ -1,0 +1,7 @@
+http:
+  routers:
+    edge-smoke:
+      rule: Method(`GET`) && Path(`/__t05/ping`)
+      entryPoints: [websecure]
+      middlewares: [edge-auth@file]
+      service: ping@internal

@@ -62,7 +62,7 @@ def test_exporter_discovery(monkeypatch):
     assert rules[0]["source_labels"] == ["__meta_consul_service"]
     assert rules[1]["source_labels"] == ["__meta_consul_health"]
     assert rules[1]["regex"] == "passing"
-    assert all(re.fullmatch(rules[0]["regex"], name) for name in [*targets, "stub"])
+    assert all(re.fullmatch(rules[0]["regex"], name) for name in [*targets, "stub", "edge-auth"])
     assert not re.fullmatch(rules[0]["regex"], "stub-internal")
     assert rules[2]["source_labels"] == [
         "__meta_consul_service_address",
@@ -131,6 +131,33 @@ def test_secret_permissions(monkeypatch, tmp_path):
         assert all(
             stat.S_IMODE(p.stat().st_mode) == 0o444 for p in (directory / "mounts").iterdir()
         )
+
+
+@pytest.mark.req("T05")
+def test_forward_auth_scope():
+    dynamic = yaml_config(ROOT / "infra/gateway/dynamic.yml")
+    forward = dynamic["http"]["middlewares"]["edge-auth"]["forwardAuth"]
+    assert forward == {
+        "address": "http://edge-auth:8000/verify",
+        "trustForwardHeader": False,
+        "authRequestHeaders": ["Authorization", "X-Correlation-Id"],
+        "authResponseHeaders": ["X-User-Id", "X-User-Roles", "X-Correlation-Id"],
+    }
+    routes = yaml_config(ROOT / "infra/compose/edge-profile-route.yml")["http"]["routers"]
+    expected = {
+        "edge-profile": "Method(`GET`) && Path(`/api/v1/users/me`)",
+        "edge-logout": "Method(`POST`) && Path(`/api/v1/auth/logout`)",
+    }
+    assert set(routes) == set(expected)
+    for name, rule in expected.items():
+        assert routes[name]["rule"] == rule
+        assert routes[name]["middlewares"] == ["edge-auth@file"]
+        assert routes[name]["service"] == "auth-service@consulcatalog"
+        assert routes[name]["priority"] == 1000
+    smoke = yaml_config(ROOT / "infra/compose/edge-smoke-route.yml")["http"]["routers"]
+    assert smoke["edge-smoke"]["service"] == "ping@internal"
+    assert smoke["edge-smoke"]["middlewares"] == ["edge-auth@file"]
+    assert "edge-smoke" not in (ROOT / "infra/compose/edge-auth.yml").read_text()
 
 
 @pytest.mark.req("T03")

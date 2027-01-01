@@ -41,7 +41,7 @@ of critical status. Deregister on SIGTERM. Query
 The lab stubs require both `FREIGHT_ENV=lab` and explicit opt-in with
 `FREIGHT_LAB_STUBS=1`. Only the `/_lab/api/v1/` routes bypass ForwardAuth.
 Traefik accepts only services tagged `freight.lab-stub`. The internal
-edge-auth `/verify` endpoint returns fixed headers only with the same opt-in.
+edge-auth `/verify` endpoint validates bearer tokens even in the lab.
 T12 must configure real routers with actual authentication and separate tags.
 The broker uses vhost `/` and user `freight`, with the local
 password in `run/secrets/rabbitmq.secret`.
@@ -70,14 +70,15 @@ the three-replica `/ready` verification live in
 an uploaded CI artifact).
 
 ```bash
-docker compose -f infra/compose/docker-compose.yml --profile core build stub
+docker compose -f infra/compose/docker-compose.yml --profile core build stub edge-auth
 FREIGHT_LAB_STUBS=1 FREIGHT_CONFIG_VERSION="$(git rev-parse --short HEAD)" \
   docker compose -f infra/compose/docker-compose.yml --profile core up -d --wait
 ```
 
 ## Tests
 
-Install pytest, PyYAML and `./libs/platform[drf,metrics]` for the combined suite.
+Install the combined suite from the repository root with
+`python -m pip install -r services/auth/requirements-test.txt -r services/edge-auth/requirements-test.txt`.
 Run `python -m pytest -q tests/integration` for the
 configuration and listener tests. These use Compose's local config parser
 and Python loopback servers. To exercise the live stack, use a fresh,
@@ -104,7 +105,7 @@ Linux. Use `--cached` to skip pulling the pinned images. The run creates a
 fresh project, binds the gateway to 18080 and 18443, and uses loopback ports
 18500 for Consul, 19090 for Prometheus and 13000 for Grafana. It tests a
 failed migration, restarts RabbitMQ, kills and pauses a stub, then restores
-both replicas. Startup and testing must finish within 600 seconds. The
+the affected replica. Startup and testing must finish within 600 seconds. The
 timing file reports image pulls separately and includes an end-to-end
 measurement from setup through evidence collection and teardown. The
 script stops the project, retains its named volumes and writes evidence
@@ -112,8 +113,8 @@ to `results/<project>/`.
 Pass `--browser "C:/Program Files/Google/Chrome/Application/chrome.exe"`
 on Windows to capture the Consul instances page in the same directory.
 
-Prometheus discovers the two public stubs and seven infrastructure targets
-through Consul. The checks require actual PostgreSQL, Redis, RabbitMQ and
+Prometheus discovers three public stubs, two edge-auth replicas and seven
+infrastructure targets through Consul. The checks require PostgreSQL, Redis, RabbitMQ and
 cAdvisor samples, plus a Grafana query through the provisioned datasource.
 ## Trusted lab boundary
 
@@ -142,7 +143,7 @@ FREIGHT_CONTAINERD_SOCKET=/var/run/docker/containerd/containerd.sock
 Use absolute paths on the Docker host. Check each with `test -S <path>`.
 Compose fails if a socket path is missing instead of creating a directory.
 Run `bash scripts/smoke-test.sh` and check `tests.txt` for positive cAdvisor
-memory samples from both stubs. A healthy scrape alone can contain only host
+memory samples from all three stubs. A healthy scrape alone can contain only host
 metrics.
 
 On POSIX, setup enforces owner-only directories (0700) and private source
@@ -159,7 +160,7 @@ run once. The smoke test checks an automatic edge-auth restart after a
 process exit. It separately disables stub restarts in the smoke override
 to measure routing convergence before the operator starts or unpauses the
 replica. The exporter registrar checks for missing entries every three
-seconds. The Consul restart test verifies that all nine targets recover.
+seconds. The Consul restart test verifies that all twelve targets recover.
 Prometheus evaluates a missing-target alert after one minute. Notification
 delivery requires a separate Alertmanager configuration.
 

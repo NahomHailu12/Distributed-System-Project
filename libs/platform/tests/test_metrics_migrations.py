@@ -122,11 +122,20 @@ def test_existing_initial_install_upgrades(outbox_pg):
     applied = recorder.applied_migrations()
     assert ("freight_platform", "0001_initial") in applied
     assert ("freight_platform", "0002_forward_only") in applied
+    assert ("freight_platform", "0003_idempotency_resource") in applied
+    recorder.record_unapplied("freight_platform", "0003_idempotency_resource")
     recorder.record_unapplied("freight_platform", "0002_forward_only")
+    with connections[outbox_pg].cursor() as cursor:
+        cursor.execute("ALTER TABLE idempotency_keys DROP COLUMN resource_id")
     try:
         call_command("migrate", "freight_platform", database=outbox_pg, verbosity=0)
-        assert ("freight_platform", "0002_forward_only") in recorder.applied_migrations()
+        applied = recorder.applied_migrations()
+        assert ("freight_platform", "0002_forward_only") in applied
+        assert ("freight_platform", "0003_idempotency_resource") in applied
     finally:
-        recorder.record_applied("freight_platform", "0002_forward_only") if (
-            ("freight_platform", "0002_forward_only") not in recorder.applied_migrations()
-        ) else None
+        with connections[outbox_pg].cursor() as cursor:
+            cursor.execute("ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS resource_id text")
+        applied = recorder.applied_migrations()
+        for migration in ("0002_forward_only", "0003_idempotency_resource"):
+            if ("freight_platform", migration) not in applied:
+                recorder.record_applied("freight_platform", migration)
