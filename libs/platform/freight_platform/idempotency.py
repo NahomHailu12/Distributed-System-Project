@@ -177,12 +177,13 @@ def execute_idempotent(request, operation: Callable, *, using: str = "default", 
             with transaction.atomic(using=using):
                 audit_replay(request, status, stored_resource_id, using=using, spec=spec)
         except Exception:
+            if getattr(raw, "_platform_audit_resource", None) is None and stored_resource_id:
+                raw._platform_audit_resource = _resource_id(stored_resource_id)
             correlation = get_correlation_id() or getattr(raw, "correlation_id", None)
             _logger.error(
                 "Replay audit write failed",
                 extra={"correlation_id": correlation, "status": status},
             )
-            raw._platform_audit_recorded = True
             return _error(request, "AUDIT_UNAVAILABLE", "Audit logging unavailable", 503)
     if status >= 400 and isinstance(body, dict) and "correlationId" in body:
         correlation_id = get_correlation_id()

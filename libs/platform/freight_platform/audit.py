@@ -109,7 +109,8 @@ def _insert(
         detail = {"onBehalfOf": str(owner)} if owner else {}
     actor_id, role = actor_identity(request)
     correlation = get_correlation_id() or getattr(raw, "correlation_id", None) or str(uuid4())
-    with connections[using].cursor() as cursor:
+    connection = connections[using]
+    with connection.cursor() as cursor:
         cursor.execute(
             "INSERT INTO audit_log (occurred_at, actor_id, actor_role, action, "
             "resource_type, resource_id, outcome, http_status, correlation_id, detail) "
@@ -126,7 +127,12 @@ def _insert(
                 json.dumps(detail),
             ],
         )
-    raw._platform_audit_recorded = True
+    if connection.in_atomic_block:
+        # Only mark recorded after the outermost transaction actually commits so
+        # rollback or commit failure still allows AuditMiddleware to record FAILED.
+        transaction.on_commit(lambda: setattr(raw, "_platform_audit_recorded", True), using=using)
+    else:
+        raw._platform_audit_recorded = True
 
 
 def audit_success(request, status: int, *, using: str = "default", spec=None):
