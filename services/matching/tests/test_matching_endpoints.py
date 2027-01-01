@@ -73,6 +73,7 @@ def _post(client, path, body, auth, key=None):
 @pytest.mark.req("FR-01", "FR-02")
 def test_m1_m2_m3_lifecycle_and_privacy(api_client):
     from django.db import connection
+    from freight_matching.models import Load
 
     client, mint = api_client
     shipper_id, shipper = mint("SHIPPER")
@@ -96,15 +97,18 @@ def test_m1_m2_m3_lifecycle_and_privacy(api_client):
     created = res.json()
     assert created["status"] == "OPEN" and created["shipperId"] == shipper_id
 
-    # Idempotent replay returns same body without a second audit row.
+    # Idempotent replay returns the same body without creating another load.
     replay = _post(client, LOADS, body, shipper, key=key)
     assert replay.status_code == 201 and replay.json() == created
+    assert Load.objects.filter(shipper_id=shipper_id).count() == 1
     with connection.cursor() as cursor:
         cursor.execute(
-            "SELECT count(*) FROM audit_log WHERE action='LOAD_CREATE' AND resource_id=%s",
+            "SELECT outcome, count(*) FROM audit_log "
+            "WHERE action='LOAD_CREATE' AND resource_id=%s GROUP BY outcome",
             [created["id"]],
         )
-        assert cursor.fetchone() == (1,)
+        counts = dict(cursor.fetchall())
+    assert counts == {"SUCCESS": 1, "REPLAY": 1}
 
     # Public list omits shipperId; mine=true includes it.
     pub = client.get(LOADS, **owner)
@@ -357,6 +361,7 @@ def test_m5_idempotency_broker_audit_and_m6_m7_role_denials(api_client):
     from unittest.mock import patch
 
     from django.db import IntegrityError, connection
+    from freight_matching.models import Bid
 
     client, mint = api_client
     _, shipper = mint("SHIPPER")
@@ -408,16 +413,22 @@ def test_m5_idempotency_broker_audit_and_m6_m7_role_denials(api_client):
     )
     assert mismatch.status_code == 422 and mismatch.json()["error"] == "IDEMPOTENCY_MISMATCH"
 
-    # Exactly 1 audit row with onBehalfOf recorded for broker bid.
+    # The replay is audited separately and does not create another bid.
+    assert Bid.objects.filter(load_id=load["id"]).count() == 1
     with connection.cursor() as cursor:
         cursor.execute(
-            "SELECT detail FROM audit_log WHERE action='BID_PLACE' AND resource_id=%s",
+            "SELECT outcome, detail FROM audit_log WHERE action='BID_PLACE' AND resource_id=%s",
             [bid_id],
         )
         rows = cursor.fetchall()
-    assert len(rows) == 1
-    detail = json.loads(rows[0][0]) if isinstance(rows[0][0], str) else rows[0][0]
-    assert detail == {"onBehalfOf": delegated_owner}
+    by_outcome = {}
+    for outcome, detail in rows:
+        if isinstance(detail, str):
+            detail = json.loads(detail)
+        by_outcome.setdefault(outcome, []).append(detail)
+    assert set(by_outcome) == {"SUCCESS", "REPLAY"}
+    assert by_outcome["SUCCESS"] == [{"onBehalfOf": delegated_owner}]
+    assert by_outcome["REPLAY"] == [{}]
 
     # Unexpected IntegrityError is NOT misclassified as 409 BID_EXISTS.
     with patch(
