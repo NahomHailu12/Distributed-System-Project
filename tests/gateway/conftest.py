@@ -77,7 +77,7 @@ class Backend(BaseHTTPRequestHandler):
     def do_GET(self):
         server = self.server
         if self.path == "/ready":
-            status = 200
+            status = server.status.get(self.path, 200)
         else:
             server.calls[self.command, self.path] += 1
             status = server.status.get(self.path, 200)
@@ -179,8 +179,8 @@ class Gateway:
                     },
                 }
             )
-        edge = self.start_edge(stack, origin)
-        self.start_gateway(stack, edge, consul_port)
+        self.start_edge(stack, origin)
+        self.start_gateway(stack, consul_port)
 
     def start_edge(self, stack, origin):
         jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(self.key.public_key()))
@@ -217,9 +217,41 @@ class Gateway:
         entry.update(Address=HOST, Port=edge_port)
         entry["Check"]["HTTP"] = self.edge_url + "/ready"
         self.consul.register(entry)
-        return self.edge_url
+        self.edge_record = entry
 
-    def start_gateway(self, stack, edge, consul_port):
+    @contextmanager
+    def unhealthy_edge(self):
+        with backend("unhealthy-edge") as replica:
+            replica.status["/ready"] = 503
+            record = {
+                **self.edge_record,
+                "ID": "edge-auth-unhealthy",
+                "Port": replica.server_port,
+                "Check": {
+                    "HTTP": f"http://{HOST}:{replica.server_port}/ready",
+                    "Interval": "1s",
+                },
+            }
+            self.consul.register(record)
+            try:
+
+                def marked_critical():
+                    checks = httpx.get(
+                        self.consul.base_url + "/v1/health/checks/edge-auth", trust_env=False
+                    ).json()
+                    return any(
+                        check["ServiceID"] == record["ID"] and check["Status"] == "critical"
+                        for check in checks
+                    )
+
+                wait_for(marked_critical)
+                # Allow a catalog refresh before exercising the registered replica.
+                time.sleep(1.1)
+                yield replica
+            finally:
+                self.consul.deregister(record["ID"])
+
+    def start_gateway(self, stack, consul_port):
         directory = self.directory
         dynamic = self.dynamic
         shutil.copytree(ROOT / "infra/gateway/plugins-local", directory / "plugins-local")
@@ -254,8 +286,9 @@ class Gateway:
         files = {source.name: source for source in (ROOT / "infra/gateway").glob("*.yml")}
         files["gateway-routes.yml"] = ROOT / "infra/compose/gateway-routes.yml"
         verifier = f"{HOST}:{port()}"
+        self.verifier_url = "http://" + verifier
         for source in files.values():
-            text = source.read_text().replace("http://edge-auth:8000", edge)
+            text = source.read_text()
             text = text.replace("127.0.0.1:8181", verifier)
             text = text.replace("/run/secrets/gateway_cert", cert.as_posix())
             text = text.replace("/run/secrets/gateway_key", key.as_posix())

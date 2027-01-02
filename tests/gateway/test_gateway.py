@@ -67,6 +67,9 @@ def test_public(gateway):
 
 
 def test_private_boundary(gateway):
+    for path in ("/health", "/ready", "/metrics", "/gateway/error/500", "/gateway/other"):
+        assert httpx.get(gateway.verifier_url + path, trust_env=False).status_code == 404
+    assert httpx.post(gateway.verifier_url + "/verify", trust_env=False).status_code == 404
     assert gateway.request("/internal/v1/holds", "POST").status_code == 404
     for path in (
         "/internal",
@@ -74,12 +77,16 @@ def test_private_boundary(gateway):
         "/verify",
         "/health",
         "/metrics",
+        "/gateway/correlation",
+        "/gateway/error/429",
+        "/gateway/error/504",
         "/gateway/error/404",
         "/degraded/shipments/1",
         ROOT + "loadsX",
     ):
         response = gateway.request(path, token=False)
         assert response.status_code == 404
+        assert response.json()["error"] == "NOT_FOUND"
         UUID(response.headers["X-Correlation-Id"])
     for token in ("bad", gateway.token(audience="freight-internal")):
         response = gateway.request(ROOT + "loads", token=token)
@@ -205,6 +212,33 @@ def test_breaker(isolated_gateway):
     assert response.status_code == 200
     print(f"Breaker recovery: {time.monotonic() - start:.3f}s")
     assert backend.calls["POST", path] > before
+
+
+def test_edge_helpers_skip_unhealthy_replica(gateway):
+    with gateway.unhealthy_edge() as replica:
+        for _ in range(3):
+            assert gateway.request("/verify").status_code == 404
+            assert gateway.request("/.well-known/jwks.json", token=False).status_code == 200
+            assert gateway.request(ROOT + "users/me").status_code == 200
+            assert gateway.request(ROOT + "loads", token=False).status_code == 401
+        assert not replica.calls
+
+
+def test_slow_shipment_exhausts_shared_deadline(isolated_gateway):
+    gateway = isolated_gateway
+    path = ROOT + "shipments/slow"
+    start = time.monotonic()
+    response = gateway.request(path, headers={"X-Correlation-Id": "slow-shipment"})
+    elapsed = time.monotonic() - start
+    print(f"Slow shipment: {elapsed:.3f}s")
+    assert sum(server.calls["GET", path] for server in gateway.shipments) == 1
+    assert 0.75 <= elapsed <= 1.2
+    assert response.status_code == 504
+    assert response.json()["error"] == "GATEWAY_TIMEOUT"
+    assert "tracking" not in response.json()
+    assert (
+        response.json()["correlationId"] == response.headers["X-Correlation-Id"] == "slow-shipment"
+    )
 
 
 def test_degraded(gateway):

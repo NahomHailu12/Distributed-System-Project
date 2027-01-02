@@ -36,17 +36,24 @@ the request context and returns a correlated 504 if the deadline expires
 before response headers are committed. The middleware runs from the
 read-only `/plugins-local` mount.
 
-T12 ForwardAuth uses a private listener on `127.0.0.1:8181` inside Traefik.
-It selects passing Edge Auth replicas from Consul and limits verification
-response headers to 350 ms. A stalled verification fails closed before the
-backend is called. A passing readiness probe can still miss a stalled
-request. The T05 overlay continues to use Docker DNS.
+T12 uses the private listener on `127.0.0.1:8181` inside Traefik for
+verification, correlation, 404 responses, gateway errors and degraded
+tracking. Only these GET handlers are routed to passing Edge Auth replicas
+from Consul. The listener is unpublished and the public routers return 404
+for these paths. Each call has a 200 ms dial timeout and a 350 ms response
+header limit within the shared budget. A stalled verification fails closed
+before the backend is called. A passing readiness probe can still miss a
+stalled request. The T05 overlay continues to use Docker DNS.
 
 S2 uses an error handler for transport failures and an authenticated
 lower-priority fallback for when Consul removes the last shipment replica.
 The latter forwards the shipment ID to `/degraded/shipments/{id}`. The
-response is 503 with tracking `DELAYED`. Shipment history and ordinary
-domain responses such as 404 keep their own behavior.
+response is 503 with tracking `DELAYED`. A registered shipment replica
+that takes longer than the remaining request budget causes Traefik to return
+a correlated 504 `GATEWAY_TIMEOUT`. The deadline cancels the request, leaving no time
+for a second call to Edge Auth. The error handler can still produce
+`DELAYED` for transport failures received before that deadline. Shipment
+history and ordinary domain responses such as 404 keep their own behavior.
 
 ## Switching rate profiles
 

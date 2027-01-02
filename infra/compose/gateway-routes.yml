@@ -117,8 +117,9 @@ http:
   services:
     gateway-errors:
       loadBalancer:
+        serversTransport: verify
         servers:
-          - url: http://edge-auth:8000
+          - url: http://127.0.0.1:8181
   serversTransports:
     verify:
       forwardingTimeouts:
@@ -137,7 +138,7 @@ http:
           milliseconds: 800
     not-found:
       forwardAuth:
-        address: http://edge-auth:8000/gateway/error/404
+        address: http://127.0.0.1:8181/gateway/error/404
         trustForwardHeader: false
         authRequestHeaders: [X-Correlation-Id]
     public-headers:
@@ -147,7 +148,7 @@ http:
           X-User-Roles: ""
     correlation:
       forwardAuth:
-        address: http://edge-auth:8000/gateway/correlation
+        address: http://127.0.0.1:8181/gateway/correlation
         trustForwardHeader: false
         authRequestHeaders: [X-Correlation-Id]
         authResponseHeaders: [X-Correlation-Id]
@@ -160,6 +161,7 @@ http:
         errorRequestHeaders: [X-Correlation-Id]
     tracking-errors:
       errors:
+        # Only errors received within the shared deadline can use this handler.
         status: ["502", "504", "599"]
         statusRewrites: {"502": "503", "504": "503", "599": "503"}
         service: gateway-errors

@@ -37,10 +37,31 @@ def test_router_scope():
 
 
 @pytest.mark.req("T12")
+def test_edge_helpers_use_private_listener():
+    config = yaml.safe_load((COMPOSE / "gateway-routes.yml").read_text())["http"]
+    private = "http://127.0.0.1:8181"
+    for name, path in (
+        ("verify-user", "/verify"),
+        ("not-found", "/gateway/error/404"),
+        ("correlation", "/gateway/correlation"),
+    ):
+        assert config["middlewares"][name]["forwardAuth"]["address"] == private + path
+    errors = config["services"]["gateway-errors"]["loadBalancer"]
+    assert errors["servers"] == [{"url": private}]
+    assert errors["serversTransport"] == "verify"
+    assert config["serversTransports"]["verify"]["forwardingTimeouts"] == {
+        "dialTimeout": "200ms",
+        "responseHeaderTimeout": "350ms",
+    }
+
+
+@pytest.mark.req("T12")
 def test_gateway_overlay_isolated_from_lab():
     overlay = yaml.load((COMPOSE / "gateway.yml").read_text(), Loader=yaml.BaseLoader)["services"]
     assert overlay["auth-service"]["environment"]["FREIGHT_GATEWAY_ROUTES"] == "1"
     command = overlay["traefik"]["command"]
+    assert "--entrypoints.verifier.address=127.0.0.1:8181" in command
+    assert overlay["edge-auth"]["environment"]["FREIGHT_GATEWAY_ROUTES"] == "1"
     assert "--providers.consulcatalog.strictchecks=passing" in command
     assert "--providers.consulcatalog.exposedbydefault=false" in command
     assert not any("freight.lab-stub" in arg for arg in command)

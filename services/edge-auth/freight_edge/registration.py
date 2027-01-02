@@ -27,7 +27,10 @@ def make_registrar(config):
             "traefik.enable=true",
             "traefik.http.services.edge-auth.loadbalancer.serverstransport=verify@file",
             "traefik.http.routers.edge-verifier.entrypoints=verifier",
-            "traefik.http.routers.edge-verifier.rule=Path(`/verify`)",
+            "traefik.http.routers.edge-verifier.rule=Method(`GET`) && "
+            "(Path(`/verify`) || Path(`/gateway/correlation`) || "
+            "PathRegexp(`^/gateway/error/(404|429|502|503|504)$`) || "
+            "PathRegexp(`^/degraded/shipments/[^/]+$`))",
             "traefik.http.routers.edge-verifier.service=edge-auth",
         ]
     record = {
