@@ -1,0 +1,7 @@
+# Install from the repository root for the combined workspace suite.
+-r requirements.txt
+./libs/platform[full,test]
+pytest==8.4.2
+PyYAML==6.0.3
+coverage==7.18.1
+ruff==0.8.4

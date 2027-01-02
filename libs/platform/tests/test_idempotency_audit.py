@@ -165,9 +165,17 @@ def pg():
                     actor_id uuid NOT NULL, key text NOT NULL,
                     request_method text, request_path text, request_sha text NOT NULL,
                     status_code integer, response jsonb,
+                    resource_id text,
                     created_at timestamptz NOT NULL DEFAULT now(),
                     PRIMARY KEY (actor_id, key)
                 );
+                CREATE TABLE outbox (
+                    id bigserial PRIMARY KEY, event_id uuid NOT NULL UNIQUE,
+                    exchange text NOT NULL, routing_key text NOT NULL,
+                    payload jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
+                    sent_at timestamptz, attempts integer NOT NULL DEFAULT 0
+                );
+                CREATE INDEX outbox_pending_idx ON outbox (id) WHERE sent_at IS NULL;
                 CREATE TABLE audit_log (
                     id bigserial PRIMARY KEY, occurred_at timestamptz NOT NULL,
                     actor_id uuid, actor_role text, action text NOT NULL,
@@ -608,7 +616,11 @@ def test_audit_schema_and_no_sensitive_data(audit_client, clean_pg):
     )
     assert response.status_code == 201
     replay = audit_client.post(
-        url, {"password": "secret-password"}, content_type="application/json", **headers
+        url,
+        {"password": "secret-password"},
+        content_type="application/json",
+        HTTP_IDEMPOTENCY_KEY="example-key",
+        HTTP_X_CORRELATION_ID="replay-correlation",
     )
     assert replay.status_code == 201
     denied = audit_client.post(
@@ -640,14 +652,17 @@ def test_audit_schema_and_no_sensitive_data(audit_client, clean_pg):
             "outcome, http_status, correlation_id, detail FROM audit_log ORDER BY id"
         )
         rows = cursor.fetchall()
-    assert len(rows) == 5
-    success, denied_row, failed_row, conflict_row, anonymous_row = rows
+    assert len(rows) == 6
+    success, replay_row, denied_row, failed_row, conflict_row, anonymous_row = rows
     assert success[0] is not None
     assert str(success[1]) == str(ACTOR)
     assert success[2:5] == ("SHIPPER", "LOAD_CREATE", "load")
     assert success[5:9] == (str(RESOURCE), "SUCCESS", 201, "test-correlation")
     detail = json.loads(success[9]) if isinstance(success[9], str) else success[9]
     assert detail == {"onBehalfOf": str(OTHER)}
+    assert replay_row[5:9] == (str(RESOURCE), "REPLAY", 201, "replay-correlation")
+    replay_detail = json.loads(replay_row[9]) if isinstance(replay_row[9], str) else replay_row[9]
+    assert replay_detail == {}
     assert denied_row[6:9] == ("DENIED", 403, "denied-correlation")
     assert failed_row[6:8] == ("FAILED", 500)
     assert conflict_row[6:8] == ("FAILED", 409)
@@ -723,3 +738,531 @@ def test_replay_revoked_during_postgres_conflict(clean_pg):
         assert winner.result(timeout=10) == 201
         assert loser.result(timeout=10) == 403
     assert count(clean_pg, "effects") == 1
+
+
+def test_replay_audit_failure_returns_503_and_retry_records_replay(
+    audit_client, clean_pg, monkeypatch
+):
+    from django.db import OperationalError, connections
+    from freight_platform import idempotency
+
+    url = f"/loads/{RESOURCE}"
+    first = audit_client.post(
+        url,
+        {"x": 1},
+        content_type="application/json",
+        HTTP_IDEMPOTENCY_KEY="retry-replay-key",
+        HTTP_X_CORRELATION_ID="corr-first",
+    )
+    assert first.status_code == 201
+
+    def fail_insert(*args, **kwargs):
+        raise OperationalError("simulated replay audit failure")
+
+    real_replay = idempotency.audit_replay
+    monkeypatch.setattr(idempotency, "audit_replay", fail_insert)
+    failed = audit_client.post(
+        url,
+        {"x": 1},
+        content_type="application/json",
+        HTTP_IDEMPOTENCY_KEY="retry-replay-key",
+        HTTP_X_CORRELATION_ID="corr-fail",
+    )
+    assert failed.status_code == 503
+    assert failed.json()["error"] == "AUDIT_UNAVAILABLE"
+    assert count(clean_pg, "effects") == 1
+
+    # Restore and retry with same key: must succeed and write REPLAY row.
+    monkeypatch.setattr(idempotency, "audit_replay", real_replay)
+    retried = audit_client.post(
+        url,
+        {"x": 1},
+        content_type="application/json",
+        HTTP_IDEMPOTENCY_KEY="retry-replay-key",
+        HTTP_X_CORRELATION_ID="corr-retry",
+    )
+    assert retried.status_code == 201
+    assert retried.json() == first.json()
+    assert count(clean_pg, "effects") == 1
+    with connections[clean_pg].cursor() as cursor:
+        cursor.execute(
+            "SELECT outcome, http_status, correlation_id, resource_id, detail "
+            "FROM audit_log ORDER BY id"
+        )
+        rows = cursor.fetchall()
+    assert len(rows) == 3
+    assert rows[0][0:4] == ("SUCCESS", 201, "corr-first", str(RESOURCE))
+    assert rows[1][0:4] == ("FAILED", 503, "corr-fail", str(RESOURCE))
+    assert rows[2][0:4] == ("REPLAY", 201, "corr-retry", str(RESOURCE))
+    replay_detail = json.loads(rows[2][4]) if isinstance(rows[2][4], str) else rows[2][4]
+    assert replay_detail == {}
+
+
+def test_replay_runs_outside_lookup_transaction_and_handles_commit_failure(clean_pg, monkeypatch):
+    from django.db import OperationalError, connections, transaction
+    from freight_platform.audit import audit_replay
+    from freight_platform.idempotency import execute_idempotent
+
+    request = make_request()
+    request._request._platform_audit_spec = ("LOAD_CREATE", "load", None)
+    request._platform_audit_resource = str(RESOURCE)
+    first = execute_idempotent(
+        request, lambda: effect(request, clean_pg), using=clean_pg, authorize=lambda _: True
+    )
+    assert first.status_code == 201
+
+    observed_in_atomic = []
+    real_atomic = transaction.atomic
+    commit_fail = [True]
+
+    class _ReplayAtomic:
+        def __init__(self, using):
+            self._inner = real_atomic(using=using)
+
+        def __enter__(self):
+            return self._inner.__enter__()
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            if observed_in_atomic and commit_fail[0]:
+                self._inner.__exit__(OperationalError, OperationalError("commit failed"), None)
+                raise OperationalError("commit failed")
+            return self._inner.__exit__(exc_type, exc_val, exc_tb)
+
+    def spy_replay(req, status, resource_id, *, using="default", spec=None):
+        observed_in_atomic.append(connections[using].in_atomic_block)
+        assert (
+            not connections[using].in_atomic_block or len(connections[using].savepoint_ids) == 0
+        ), "REPLAY audit must run in a top-level transaction, not a savepoint"
+        return audit_replay(req, status, resource_id, using=using, spec=spec)
+
+    from freight_platform import idempotency
+
+    monkeypatch.setattr(idempotency, "audit_replay", spy_replay)
+    monkeypatch.setattr(
+        idempotency.transaction, "atomic", lambda using="default": _ReplayAtomic(using)
+    )
+
+    replay_req = make_request()
+    replay_req._request._platform_audit_spec = ("LOAD_CREATE", "load", None)
+    replay_req._request.correlation_id = "corr-commit-fail"
+    failed = execute_idempotent(
+        replay_req,
+        lambda: pytest.fail("must not re-execute"),
+        using=clean_pg,
+        authorize=lambda _: True,
+    )
+    assert failed.status_code == 503
+    assert failed.data["error"] == "AUDIT_UNAVAILABLE"
+    assert not getattr(replay_req._request, "_platform_audit_recorded", False)
+    assert observed_in_atomic == [True]
+    assert count(clean_pg, "effects") == 1
+    with connections[clean_pg].cursor() as cursor:
+        cursor.execute(
+            "SELECT status_code, resource_id FROM idempotency_keys WHERE actor_id=%s AND key=%s",
+            [str(ACTOR), "example-key"],
+        )
+        assert cursor.fetchone() == (201, str(RESOURCE))
+
+    commit_fail[0] = False
+    retry_req = make_request()
+    retry_req._request._platform_audit_spec = ("LOAD_CREATE", "load", None)
+    retry_req._request.correlation_id = "corr-commit-ok"
+    retried = execute_idempotent(
+        retry_req,
+        lambda: pytest.fail("must not re-execute"),
+        using=clean_pg,
+        authorize=lambda _: True,
+    )
+    assert retried.status_code == 201
+    assert retried.data == first.data
+    assert count(clean_pg, "effects") == 1
+    with connections[clean_pg].cursor() as cursor:
+        cursor.execute(
+            "SELECT outcome, http_status, correlation_id, resource_id FROM audit_log ORDER BY id"
+        )
+        rows = cursor.fetchall()
+    assert rows == [
+        ("SUCCESS", 201, "test-correlation", str(RESOURCE)),
+        ("REPLAY", 201, "corr-commit-ok", str(RESOURCE)),
+    ]
+
+
+def test_missing_idempotency_key_and_unmatched_post_audit_rules(audit_client, clean_pg):
+    from django.db import connections
+
+    url = f"/loads/{RESOURCE}"
+    missing = audit_client.post(
+        url, {"x": 1}, content_type="application/json", HTTP_X_CORRELATION_ID="corr-no-key"
+    )
+    assert missing.status_code == 400
+    short = audit_client.post(
+        url,
+        {"x": 1},
+        content_type="application/json",
+        HTTP_IDEMPOTENCY_KEY="bad",
+        HTTP_X_CORRELATION_ID="corr-short-key",
+    )
+    assert short.status_code == 400
+    unmatched = audit_client.post("/unmatched/route", {}, content_type="application/json")
+    assert unmatched.status_code == 404
+
+    with connections[clean_pg].cursor() as cursor:
+        cursor.execute("SELECT outcome, http_status, correlation_id FROM audit_log ORDER BY id")
+        rows = cursor.fetchall()
+    assert rows == [
+        ("FAILED", 400, "corr-no-key"),
+        ("FAILED", 400, "corr-short-key"),
+    ]
+
+
+def test_mixed_hundred_write_requests_produce_exact_hundred_audit_rows(audit_client, clean_pg):
+    from django.db import connections
+
+    url = f"/loads/{RESOURCE}"
+    expected = {"SUCCESS": 0, "REPLAY": 0, "DENIED": 0, "FAILED": 0}
+    for i in range(40):
+        res = audit_client.post(
+            url,
+            {"n": i},
+            content_type="application/json",
+            HTTP_IDEMPOTENCY_KEY=f"mix-key-{i:04d}",
+            HTTP_X_CORRELATION_ID=f"corr-ok-{i}",
+        )
+        assert res.status_code == 201
+        expected["SUCCESS"] += 1
+    for i in range(20):
+        res = audit_client.post(
+            url,
+            {"n": i},
+            content_type="application/json",
+            HTTP_IDEMPOTENCY_KEY=f"mix-key-{i:04d}",
+            HTTP_X_CORRELATION_ID=f"corr-replay-{i}",
+        )
+        assert res.status_code == 201
+        expected["REPLAY"] += 1
+    for i in range(10):
+        res = audit_client.post(
+            url,
+            {"deny": True},
+            content_type="application/json",
+            HTTP_IDEMPOTENCY_KEY=f"mix-deny-{i:04d}",
+        )
+        assert res.status_code == 403
+        expected["DENIED"] += 1
+    for _ in range(10):
+        res = audit_client.post(url, {}, content_type="application/json", HTTP_X_TEST_ANONYMOUS="1")
+        assert res.status_code == 401
+        expected["DENIED"] += 1
+    for i in range(10):
+        res = audit_client.post(url, {"n": i}, content_type="application/json")
+        assert res.status_code == 400
+        expected["FAILED"] += 1
+    for i in range(5):
+        res = audit_client.post(
+            url,
+            {"conflict": True},
+            content_type="application/json",
+            HTTP_IDEMPOTENCY_KEY=f"mix-conf-{i:04d}",
+        )
+        assert res.status_code == 409
+        expected["FAILED"] += 1
+    for i in range(5):
+        res = audit_client.post(
+            url,
+            {"fail": True},
+            content_type="application/json",
+            HTTP_IDEMPOTENCY_KEY=f"mix-fail-{i:04d}",
+        )
+        assert res.status_code == 500
+        expected["FAILED"] += 1
+
+    assert sum(expected.values()) == 100
+    assert count(clean_pg, "effects") == 40
+    assert count(clean_pg, "outbox") == 0
+    with connections[clean_pg].cursor() as cursor:
+        cursor.execute("SELECT outcome, count(*) FROM audit_log GROUP BY outcome")
+        actual = dict(cursor.fetchall())
+    assert sum(actual.values()) == 100
+    assert actual == expected
+
+
+def test_replay_204_null_preserves_resource_id_and_outbox(clean_pg):
+    from django.db import connections
+    from django.test import Client, override_settings
+    from django.urls import path
+    from freight_platform.audit import audit_action, audited, set_audit_resource
+    from freight_platform.idempotency import idempotent
+    from rest_framework.authentication import BaseAuthentication
+    from rest_framework.response import Response
+    from rest_framework.views import APIView
+
+    session_id = uuid4()
+    executions = [0]
+
+    class TestAuth(BaseAuthentication):
+        def authenticate(self, request):
+            return SimpleNamespace(pk=ACTOR, role="SHIPPER", is_authenticated=True), None
+
+        def authenticate_header(self, request):
+            return "Test"
+
+    @audit_action("AUTH_LOGOUT", "session")
+    class NoContentView(APIView):
+        authentication_classes = [TestAuth]
+        permission_classes = []
+
+        @idempotent(using=clean_pg, authorize=lambda request, **kwargs: True)
+        @audited(using=clean_pg)
+        def post(self, request):
+            executions[0] += 1
+            set_audit_resource(request, session_id)
+            with connections[clean_pg].cursor() as cursor:
+                cursor.execute("INSERT INTO effects (actor_id) VALUES (%s)", [str(ACTOR)])
+                cursor.execute(
+                    "INSERT INTO outbox (event_id, exchange, routing_key, payload, created_at, "
+                    "attempts) VALUES (%s, 'ex', 'rk', '{}'::jsonb, now(), 0)",
+                    [str(uuid4())],
+                )
+            return Response(status=204)
+
+    module = sys.modules[__name__]
+    old_patterns = getattr(module, "urlpatterns", None)
+    module.urlpatterns = [path("logout", NoContentView.as_view())]
+    try:
+        with override_settings(
+            ROOT_URLCONF=__name__,
+            ALLOWED_HOSTS=["testserver"],
+            MIDDLEWARE=[
+                "freight_platform.correlation.CorrelationMiddleware",
+                "freight_platform.audit.AuditMiddleware",
+            ],
+            FREIGHT_AUDIT_DATABASE_ALIAS=clean_pg,
+            REST_FRAMEWORK={"UNAUTHENTICATED_USER": None},
+        ):
+            client = Client(raise_request_exception=False)
+            first = client.post(
+                "/logout",
+                {},
+                content_type="application/json",
+                HTTP_IDEMPOTENCY_KEY="logout-204-key",
+                HTTP_X_CORRELATION_ID="corr-204-first",
+            )
+            assert first.status_code == 204
+            assert count(clean_pg, "outbox") == 1
+            replay = client.post(
+                "/logout",
+                {},
+                content_type="application/json",
+                HTTP_IDEMPOTENCY_KEY="logout-204-key",
+                HTTP_X_CORRELATION_ID="corr-204-replay",
+            )
+            assert replay.status_code == 204
+    finally:
+        if old_patterns is None:
+            del module.urlpatterns
+        else:
+            module.urlpatterns = old_patterns
+
+    assert executions[0] == 1
+    assert count(clean_pg, "effects") == 1
+    assert count(clean_pg, "outbox") == 1
+    with connections[clean_pg].cursor() as cursor:
+        cursor.execute(
+            "SELECT outcome, http_status, correlation_id, resource_id, detail "
+            "FROM audit_log ORDER BY id"
+        )
+        rows = cursor.fetchall()
+    assert rows == [
+        ("SUCCESS", 204, "corr-204-first", str(session_id), {}),
+        ("REPLAY", 204, "corr-204-replay", str(session_id), {}),
+    ] or rows == [
+        ("SUCCESS", 204, "corr-204-first", str(session_id), "{}"),
+        ("REPLAY", 204, "corr-204-replay", str(session_id), "{}"),
+    ]
+
+
+def test_business_commit_failure_rolls_back_success_and_records_failed(clean_pg, monkeypatch):
+    from django.db import OperationalError, connections, transaction
+    from django.test import Client, override_settings
+    from django.urls import path
+    from freight_platform import audit as audit_mod
+    from freight_platform.audit import audit_action, audited, set_audit_resource
+    from rest_framework.authentication import BaseAuthentication
+    from rest_framework.response import Response
+    from rest_framework.views import APIView
+
+    class TestAuth(BaseAuthentication):
+        def authenticate(self, request):
+            return SimpleNamespace(pk=ACTOR, role="SHIPPER", is_authenticated=True), None
+
+        def authenticate_header(self, request):
+            return "Test"
+
+    @audit_action("LOAD_CREATE", "load")
+    class CommitFailView(APIView):
+        authentication_classes = [TestAuth]
+        permission_classes = []
+
+        @audited(using=clean_pg)
+        def post(self, request):
+            set_audit_resource(request, RESOURCE)
+            with connections[clean_pg].cursor() as cursor:
+                cursor.execute("INSERT INTO effects (actor_id) VALUES (%s)", [str(ACTOR)])
+            return Response({"id": str(RESOURCE)}, status=201)
+
+    real_atomic = transaction.atomic
+    armed = [True]
+
+    class _CommitFailAtomic:
+        def __init__(self, using):
+            self._inner = real_atomic(using=using)
+
+        def __enter__(self):
+            return self._inner.__enter__()
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            if armed[0]:
+                armed[0] = False
+                self._inner.__exit__(OperationalError, OperationalError("commit failed"), None)
+                raise OperationalError("commit failed")
+            return self._inner.__exit__(exc_type, exc_val, exc_tb)
+
+    monkeypatch.setattr(
+        audit_mod.transaction, "atomic", lambda using="default": _CommitFailAtomic(using)
+    )
+
+    module = sys.modules[__name__]
+    old_patterns = getattr(module, "urlpatterns", None)
+    module.urlpatterns = [path("commit-fail", CommitFailView.as_view())]
+    try:
+        with override_settings(
+            ROOT_URLCONF=__name__,
+            ALLOWED_HOSTS=["testserver"],
+            MIDDLEWARE=[
+                "freight_platform.correlation.CorrelationMiddleware",
+                "freight_platform.audit.AuditMiddleware",
+            ],
+            FREIGHT_AUDIT_DATABASE_ALIAS=clean_pg,
+            REST_FRAMEWORK={"UNAUTHENTICATED_USER": None},
+        ):
+            client = Client(raise_request_exception=False)
+            res = client.post(
+                "/commit-fail",
+                {},
+                content_type="application/json",
+                HTTP_X_CORRELATION_ID="corr-biz-commit-fail",
+            )
+    finally:
+        if old_patterns is None:
+            del module.urlpatterns
+        else:
+            module.urlpatterns = old_patterns
+
+    assert res.status_code == 500
+    assert count(clean_pg, "effects") == 0
+    with connections[clean_pg].cursor() as cursor:
+        cursor.execute(
+            "SELECT outcome, http_status, correlation_id, resource_id FROM audit_log ORDER BY id"
+        )
+        rows = cursor.fetchall()
+    assert rows == [("FAILED", 500, "corr-biz-commit-fail", str(RESOURCE))]
+
+
+def test_replay_failure_without_url_kwarg_preserves_resource_id(clean_pg, monkeypatch):
+    from django.db import OperationalError, connections
+    from django.test import Client, override_settings
+    from django.urls import path
+    from freight_platform import idempotency
+    from freight_platform.audit import audit_action, audited, set_audit_resource
+    from freight_platform.idempotency import idempotent
+    from rest_framework.authentication import BaseAuthentication
+    from rest_framework.response import Response
+    from rest_framework.views import APIView
+
+    class TestAuth(BaseAuthentication):
+        def authenticate(self, request):
+            return SimpleNamespace(pk=ACTOR, role="SHIPPER", is_authenticated=True), None
+
+        def authenticate_header(self, request):
+            return "Test"
+
+    @audit_action("LOAD_CREATE", "load")
+    class CreateLoadView(APIView):
+        authentication_classes = [TestAuth]
+        permission_classes = []
+
+        @idempotent(using=clean_pg, authorize=lambda request, **kwargs: True)
+        @audited(using=clean_pg)
+        def post(self, request):
+            set_audit_resource(request, RESOURCE)
+            with connections[clean_pg].cursor() as cursor:
+                cursor.execute("INSERT INTO effects (actor_id) VALUES (%s)", [str(ACTOR)])
+            return Response({"id": str(RESOURCE)}, status=201)
+
+    module = sys.modules[__name__]
+    old_patterns = getattr(module, "urlpatterns", None)
+    module.urlpatterns = [path("loads", CreateLoadView.as_view())]
+    try:
+        with override_settings(
+            ROOT_URLCONF=__name__,
+            ALLOWED_HOSTS=["testserver"],
+            MIDDLEWARE=[
+                "freight_platform.correlation.CorrelationMiddleware",
+                "freight_platform.audit.AuditMiddleware",
+            ],
+            FREIGHT_AUDIT_DATABASE_ALIAS=clean_pg,
+            REST_FRAMEWORK={"UNAUTHENTICATED_USER": None},
+        ):
+            client = Client(raise_request_exception=False)
+            first = client.post(
+                "/loads",
+                {"origin": "Addis"},
+                content_type="application/json",
+                HTTP_IDEMPOTENCY_KEY="no-kwarg-replay-key",
+                HTTP_X_CORRELATION_ID="corr-no-kwarg-first",
+            )
+            assert first.status_code == 201
+
+            real_replay = idempotency.audit_replay
+
+            def fail_replay(*args, **kwargs):
+                raise OperationalError("simulated replay audit failure")
+
+            monkeypatch.setattr(idempotency, "audit_replay", fail_replay)
+            failed = client.post(
+                "/loads",
+                {"origin": "Addis"},
+                content_type="application/json",
+                HTTP_IDEMPOTENCY_KEY="no-kwarg-replay-key",
+                HTTP_X_CORRELATION_ID="corr-no-kwarg-fail",
+            )
+            assert failed.status_code == 503
+            assert failed.json()["error"] == "AUDIT_UNAVAILABLE"
+
+            monkeypatch.setattr(idempotency, "audit_replay", real_replay)
+            retried = client.post(
+                "/loads",
+                {"origin": "Addis"},
+                content_type="application/json",
+                HTTP_IDEMPOTENCY_KEY="no-kwarg-replay-key",
+                HTTP_X_CORRELATION_ID="corr-no-kwarg-retry",
+            )
+            assert retried.status_code == 201
+            assert retried.json() == first.json()
+    finally:
+        if old_patterns is None:
+            del module.urlpatterns
+        else:
+            module.urlpatterns = old_patterns
+
+    assert count(clean_pg, "effects") == 1
+    with connections[clean_pg].cursor() as cursor:
+        cursor.execute(
+            "SELECT outcome, http_status, correlation_id, resource_id FROM audit_log ORDER BY id"
+        )
+        rows = cursor.fetchall()
+    assert rows == [
+        ("SUCCESS", 201, "corr-no-kwarg-first", str(RESOURCE)),
+        ("FAILED", 503, "corr-no-kwarg-fail", str(RESOURCE)),
+        ("REPLAY", 201, "corr-no-kwarg-retry", str(RESOURCE)),
+    ]

@@ -1,0 +1,15 @@
+# Install from the repository root with Python 3.12.
+./libs/platform[auth,drf]
+freight-platform==0.2.0
+asgiref==3.14.0
+cffi==2.1.1
+cryptography==51.0.1
+Django==5.2.20
+djangorestframework==3.18.3
+gunicorn==23.0.0
+packaging==26.4
+psycopg2-binary==2.9.13
+pycparser==3.12
+PyJWT==2.15.1
+redis==5.2.1
+sqlparse==0.6.1
